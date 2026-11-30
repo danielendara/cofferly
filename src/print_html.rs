@@ -299,8 +299,9 @@ mod tests {
         let wallets = crate::data::snack_allowance_bus_fare_test_wallets();
 
         let path = dir.path().join("ledger.html");
-        let (written, _) =
+        let (written, count) =
             write_printable_ledger_filtered(&path, &wallets[..1], "snack", printed_on()).unwrap();
+        assert_eq!(count, 2);
         let html = std::fs::read_to_string(written).unwrap();
         assert!(html.contains("Showing 2 of 3 entries matching"));
         assert!(html.contains("Balances include every entry"));
