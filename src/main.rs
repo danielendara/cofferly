@@ -2760,6 +2760,22 @@ impl eframe::App for CofferlyApp {
                 });
             });
 
+        egui::Panel::bottom("parent_mode_status_bar")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::FAINT_BG)
+                    .inner_margin(egui::Margin::symmetric(11, 8))
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_width(WALLET_PICKER_WIDTH);
+                    self.status_area(ui);
+                });
+            });
+
         egui::Panel::left("wallet_picker")
             .resizable(false)
             .min_size(WALLET_PICKER_WIDTH)
@@ -2899,17 +2915,6 @@ impl eframe::App for CofferlyApp {
                         ui.add_space(7.0);
                         self.entry_form(ui);
                     });
-            });
-
-        egui::Panel::bottom("parent_mode_status_bar")
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_width(WALLET_PICKER_WIDTH);
-                    self.status_area(ui);
-                });
             });
 
         egui::CentralPanel::default()
