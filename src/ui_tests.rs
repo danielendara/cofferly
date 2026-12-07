@@ -172,6 +172,34 @@ fn journey_settings_warns_about_the_last_backup_until_a_fresh_copy_is_saved() {
     assert!(!label_containing(&h, "uses your previous Coffer Story"));
 }
 
+/// Default viewport from [`harness`]: 1080×720 logical pixels.
+const HARNESS_HEIGHT: f32 = 720.0;
+
+fn status_fully_visible_in_viewport(harness: &AppHarness, message: &str) {
+    let status = harness.get_by_role_and_label(Role::Status, message);
+    let rect = status.rect();
+    assert!(
+        rect.top() >= 0.0 && rect.bottom() <= HARNESS_HEIGHT,
+        "status {message:?} rect {rect:?} should lie inside [0, {HARNESS_HEIGHT}]"
+    );
+    // When the toast lived below the entry form inside the column scroll area,
+    // egui 0.38 pushed it to ~718px (see mutation proof in the PR).
+    assert!(
+        rect.bottom() <= HARNESS_HEIGHT - 5.0,
+        "status {message:?} rect {rect:?} should keep a bottom margin at the default size"
+    );
+}
+
+#[test]
+fn status_toast_visible_after_recording_spend_at_default_window_size() {
+    let dir = TempDir::new().unwrap();
+    let _data_dir = ScopedDataDir::set(dir.path());
+    let mut h = harness();
+    first_run_setup(&mut h);
+    record_snack_spend(&mut h);
+    status_fully_visible_in_viewport(&h, "Deducted $5.00 for Child 1: Snack.");
+}
+
 #[test]
 fn journey_first_run_setup_then_record_a_spend() {
     let dir = TempDir::new().unwrap();

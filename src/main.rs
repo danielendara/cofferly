@@ -2898,10 +2898,18 @@ impl eframe::App for CofferlyApp {
 
                         ui.add_space(7.0);
                         self.entry_form(ui);
-
-                        ui.add_space(6.0);
-                        self.status_area(ui);
                     });
+            });
+
+        egui::Panel::bottom("parent_mode_status_bar")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_width(WALLET_PICKER_WIDTH);
+                    self.status_area(ui);
+                });
             });
 
         egui::CentralPanel::default()
