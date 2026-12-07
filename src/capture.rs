@@ -65,7 +65,7 @@ pub struct CaptureSession {
     current: Option<CaptureTarget>,
     frames_on_target: u32,
     waiting_for_shot: bool,
-    /// Filled by the egui 0.37 screenshot callback once the frame is read back.
+    /// Filled by the egui screenshot callback once the frame is read back.
     pending_shot: Arc<Mutex<Option<Arc<ColorImage>>>>,
     done: bool,
 }
