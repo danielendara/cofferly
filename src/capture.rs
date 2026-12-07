@@ -409,8 +409,8 @@ mod tests {
     #[test]
     fn save_color_image_writes_exact_rgba_png_dimensions() {
         let rgba = [
-            10u8, 20, 30, 200, 40, 50, 60, 201, 70, 80, 90, 202, 100, 110, 120, 203, 130, 140,
-            150, 204, 160, 170, 180, 205,
+            10u8, 20, 30, 200, 40, 50, 60, 201, 70, 80, 90, 202, 100, 110, 120, 203, 130, 140, 150,
+            204, 160, 170, 180, 205,
         ];
         let image = Arc::new(ColorImage::from_rgba_unmultiplied([3, 2], &rgba));
         let mut expected = Vec::with_capacity(rgba.len());
@@ -425,9 +425,7 @@ mod tests {
             .path()
             .with_extension("png");
         save_color_image(&image, &path).expect("write png");
-        let decoded = image::open(&path)
-            .expect("read png")
-            .to_rgba8();
+        let decoded = image::open(&path).expect("read png").to_rgba8();
         assert_eq!(decoded.dimensions(), (3, 2));
         assert_eq!(decoded.as_raw(), expected.as_slice());
         let _ = std::fs::remove_file(&path);
