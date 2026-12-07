@@ -339,9 +339,9 @@ fn save_color_image(image: &Arc<ColorImage>, path: &Path) -> Result<(), String> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let mut rgba = Vec::with_capacity(w * h * 4);
-    for pixel in &image.pixels {
+    for pixel in image.pixels() {
         rgba.push(pixel.r());
         rgba.push(pixel.g());
         rgba.push(pixel.b());
@@ -404,5 +404,32 @@ mod tests {
                 && line.contains("settings")
                 && !line.contains("story-setup")
         }));
+    }
+
+    #[test]
+    fn save_color_image_writes_exact_rgba_png_dimensions() {
+        let rgba = [
+            10u8, 20, 30, 200, 40, 50, 60, 201, 70, 80, 90, 202, 100, 110, 120, 203, 130, 140,
+            150, 204, 160, 170, 180, 205,
+        ];
+        let image = Arc::new(ColorImage::from_rgba_unmultiplied([3, 2], &rgba));
+        let mut expected = Vec::with_capacity(rgba.len());
+        for pixel in image.pixels() {
+            expected.push(pixel.r());
+            expected.push(pixel.g());
+            expected.push(pixel.b());
+            expected.push(pixel.a());
+        }
+        let path = tempfile::NamedTempFile::new()
+            .expect("temp file")
+            .path()
+            .with_extension("png");
+        save_color_image(&image, &path).expect("write png");
+        let decoded = image::open(&path)
+            .expect("read png")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (3, 2));
+        assert_eq!(decoded.as_raw(), expected.as_slice());
+        let _ = std::fs::remove_file(&path);
     }
 }
