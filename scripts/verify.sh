@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Single local verify entrypoint (mirrors and extends GitHub Actions CI). Fails fast, in order:
-# vault guard, docs self-check, fmt, clippy (lint), cargo audit, unit tests,
-# coverage gate, GUI smoke (the app's own capture mode under a virtual display).
+# vault guard, Windows ship-manifest parity, docs self-check, fmt, clippy (lint),
+# cargo audit, unit tests, coverage gate, GUI smoke (capture under a virtual display).
 # Usage: scripts/verify.sh
 # Audit step needs network (RustSec advisory DB). Install: cargo install cargo-audit --locked
 # Step 8/8 on Linux needs xkbcommon-x11 + a Vulkan ICD (lavapipe). If missing, see the verify-cofferly skill "Headless libs".
@@ -48,7 +48,7 @@ headless_preflight() {
   if ((${#missing[@]})); then
     local joined
     joined=$(IFS=', '; echo "${missing[*]}")
-    printf 'verify preflight: missing %s for GUI smoke (step 8/8).\n' "$joined"
+    printf 'verify preflight: missing %s for GUI smoke (step 9/9).\n' "$joined"
     echo 'Install system packages or use the headless scratch-dir workaround in'
     echo '`.cursor/skills/verify-cofferly/SKILL.md` → "Headless libs".'
     exit 1
@@ -56,37 +56,41 @@ headless_preflight() {
 }
 
 if [[ "$(uname -s)" == Linux ]]; then
-  step 0/8 "headless libs (libxkbcommon-x11, Vulkan ICD)"
+  step 0/9 "headless libs (libxkbcommon-x11, Vulkan ICD)"
   headless_preflight
 fi
 
-step 1/8 "vault guard"
+step 1/9 "vault guard"
 ./scripts/check-vault-paths.sh
 
-step 2/8 "docs self-check"
+step 2/9 "Windows ship-manifest parity"
+python3 scripts/check_windows_ship_manifest.py
+python3 scripts/check_windows_ship_manifest.py --fixtures
+
+step 3/9 "docs self-check"
 ./scripts/check-docs.sh
 
-step 3/8 "format"
+step 4/9 "format"
 cargo fmt -- --check
 
-step 4/8 "lint (clippy)"
+step 5/9 "lint (clippy)"
 cargo clippy --all-targets --locked -- -D warnings
 
-step 5/8 "security audit (cargo audit)"
+step 6/9 "security audit (cargo audit)"
 command -v cargo-audit >/dev/null || {
   echo "cargo-audit not found; install with: cargo install cargo-audit --locked"
   exit 1
 }
 cargo audit
 
-step 6/8 "unit tests"
+step 7/9 "unit tests"
 cargo test --locked
 
-step 7/8 "coverage gate (>=74% lines, views/capture excluded)"
+step 8/9 "coverage gate (>=74% lines, views/capture excluded)"
 cargo llvm-cov --locked --fail-under-lines 74 \
   --ignore-filename-regex '(^|/)src/(views|capture)\.rs$'
 
-step 8/8 "GUI smoke (capture story-unlock, isolated data dir)"
+step 9/9 "GUI smoke (capture story-unlock, isolated data dir)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cargo build --release --locked

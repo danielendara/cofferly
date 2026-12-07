@@ -8,7 +8,7 @@ Cofferly: local-only allowance wallet for kids. Rust + eframe/egui desktop app, 
 - Always set `COFFERLY_DATA_DIR` to a temp dir when running the app; never touch a real vault. Tests that touch the data dir use `ScopedDataDir` (`src/test_support.rs`).
 - This repository is public. Report anything that could expose family data or weaken the vault privately (see `SECURITY.md`), never in a PR, issue, commit or comment.
 - `src/story.rs` `CATALOG` ids and their order, the `coffer-story-v1:` encoding, and the envelope layout and Argon2id parameters in `src/crypto.rs` are a file format: existing vaults stop opening if any of them changes. A change needs a new format version and a migration, not an edit.
-- Do not loosen a guard to get green: the vault guard, `scripts/check_security_workflows.py`, the coverage floor, `[lints.clippy]` in `Cargo.toml`, or `.cargo/audit.toml` (ignores need a written reason).
+- Do not loosen a guard to get green: the vault guard, `scripts/check_windows_ship_manifest.py`, `scripts/check_security_workflows.py`, the coverage floor, `[lints.clippy]` in `Cargo.toml`, or `.cargo/audit.toml` (ignores need a written reason).
 
 ## Verify
 **Run `scripts/verify.sh` before every PR.** It runs, fail-fast: vault guard, docs self-check, fmt, clippy, audit, tests, coverage gate, GUI smoke (clippy covers typecheck; run `cargo check` separately if needed). GitHub Actions CI (`.github/workflows/ci.yml`) is live on this public repo; it must also be green on the PR. CI additionally runs `python3 scripts/check_security_workflows.py`, which verify does not: run it yourself when you touch `.github/workflows/`.
@@ -21,6 +21,7 @@ Single steps:
 - Docs self-check: `scripts/check-docs.sh`
 - Coverage gate: `cargo llvm-cov --locked --fail-under-lines 74 --ignore-filename-regex '(^|/)src/(views|capture)\.rs$'`
 - Vault guard: `scripts/check-vault-paths.sh`
+- Windows ship manifest: `scripts/check_windows_ship_manifest.py` (fixture mode: `--fixtures`; compares `scripts/package-windows.ps1` and `installer/Cofferly.iss`, zip-only except `START-HERE.txt`)
 - Security audit: `cargo audit` (needs `cargo install cargo-audit --locked` and network to fetch/update the RustSec advisory DB). Accepted advisory ignores live only in `.cargo/audit.toml`. To triage a new failure: prefer updating `Cargo.lock`/dependencies; if an ignore is truly warranted, add the `RUSTSEC-…` id to `[advisories] ignore` in `.cargo/audit.toml` with a short comment in the PR.
 - UI journeys: headless `egui_kittest` tests in `src/ui_tests.rs`, run by `cargo test` (`cargo test ui_tests` for only them); UI-state changes should add a journey there.
 - GUI smoke: the app's capture mode (`COFFERLY_CAPTURE`) under `xvfb-run`, wired into verify.
