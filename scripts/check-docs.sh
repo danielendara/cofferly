@@ -28,5 +28,9 @@ for f in $actual; do
   grep -q "$f" "$skill" || { echo "::error::SKILL.md does not list capture file $f"; fail=1; }
 done
 
+if ! python3 scripts/check_egui_comment_versions.py; then
+  fail=1
+fi
+
 [[ $fail -eq 0 ]] && echo "docs check OK"
 exit $fail

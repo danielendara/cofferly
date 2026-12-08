@@ -18,7 +18,7 @@ Single steps:
 - Lint: `cargo clippy --all-targets --locked -- -D warnings`
 - Typecheck: `cargo check --all-targets --locked`
 - Unit tests: `cargo test --locked`
-- Docs self-check: `scripts/check-docs.sh`
+- Docs self-check: `scripts/check-docs.sh` (includes `scripts/check_egui_comment_versions.py` for stale `egui 0.NN` comment pins vs `Cargo.toml`)
 - Coverage gate: `cargo llvm-cov --locked --fail-under-lines 74 --ignore-filename-regex '(^|/)src/(views|capture)\.rs$'`
 - Vault guard: `scripts/check-vault-paths.sh`
 - Security audit: `cargo audit` (needs `cargo install cargo-audit --locked` and network to fetch/update the RustSec advisory DB). Accepted advisory ignores live only in `.cargo/audit.toml`. To triage a new failure: prefer updating `Cargo.lock`/dependencies; if an ignore is truly warranted, add the `RUSTSEC-…` id to `[advisories] ignore` in `.cargo/audit.toml` with a short comment in the PR.
