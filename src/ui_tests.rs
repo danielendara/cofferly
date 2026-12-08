@@ -4,6 +4,7 @@
 //! against an empty temp data dir (the first-run path); fixtures only.
 use super::*;
 use crate::test_support::ScopedDataDir;
+use crate::theme::WALLET_PICKER_WIDTH;
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use egui_kittest::Harness;
@@ -41,6 +42,12 @@ fn has_label(harness: &AppHarness, label: &str) -> bool {
 }
 
 fn click(harness: &mut AppHarness, label: &str) {
+    if let Some(node) = harness.query_by_label(label) {
+        node.scroll_to_me();
+        for _ in 0..4 {
+            harness.step();
+        }
+    }
     harness.get_by_label(label).click();
     // Let the click land and the resulting screen lay out before the next query.
     for _ in 0..4 {
@@ -172,6 +179,42 @@ fn journey_settings_warns_about_the_last_backup_until_a_fresh_copy_is_saved() {
     assert!(!label_containing(&h, "uses your previous Coffer Story"));
 }
 
+/// Default viewport from [`harness`]: 1080×720 logical pixels.
+const HARNESS_HEIGHT: f32 = 720.0;
+
+fn status_fully_visible_in_viewport(harness: &AppHarness, message: &str) {
+    let status = harness.get_by_role_and_label(Role::Status, message);
+    let rect = status.rect();
+    assert!(
+        rect.top() >= 0.0 && rect.bottom() <= HARNESS_HEIGHT,
+        "status {message:?} rect {rect:?} should lie inside [0, {HARNESS_HEIGHT}]"
+    );
+    // When the toast lived below the entry form inside the column scroll area,
+    // egui 0.38 pushed it to ~718px (see mutation proof in the PR).
+    assert!(
+        rect.bottom() <= HARNESS_HEIGHT - 5.0,
+        "status {message:?} rect {rect:?} should keep a bottom margin at the default size"
+    );
+    assert!(
+        rect.left() >= 0.0,
+        "status {message:?} rect {rect:?} should sit in the wallet column (left edge)"
+    );
+    assert!(
+        rect.right() <= WALLET_PICKER_WIDTH,
+        "status {message:?} rect {rect:?} should stay within wallet column width {WALLET_PICKER_WIDTH}"
+    );
+}
+
+#[test]
+fn status_toast_visible_after_recording_spend_at_default_window_size() {
+    let dir = TempDir::new().unwrap();
+    let _data_dir = ScopedDataDir::set(dir.path());
+    let mut h = harness();
+    first_run_setup(&mut h);
+    record_snack_spend(&mut h);
+    status_fully_visible_in_viewport(&h, "Deducted $5.00 for Child 1: Snack.");
+}
+
 #[test]
 fn journey_first_run_setup_then_record_a_spend() {
     let dir = TempDir::new().unwrap();
@@ -273,10 +316,7 @@ fn journey_failed_save_rolls_back_the_entry_and_keeps_the_draft() {
     std::fs::write(&data_dir, b"not a directory").unwrap();
     let vault_before = std::fs::read(&saved_vault).unwrap();
 
-    type_into(&mut h, Role::TextInput, DESCRIPTION_EMPTY, "Snack");
-    type_into(&mut h, Role::TextInput, "Amount", "5.00");
-    click(&mut h, "Record spending");
-    click(&mut h, "Record spending anyway");
+    record_snack_spend(&mut h);
 
     assert!(label_containing(&h, "Could not save:"));
     assert!(label_containing(&h, "The entry was not recorded."));
