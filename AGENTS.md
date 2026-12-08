@@ -18,7 +18,7 @@ Single steps:
 - Lint: `cargo clippy --all-targets --locked -- -D warnings`
 - Typecheck: `cargo check --all-targets --locked`
 - Unit tests: `cargo test --locked`
-- Docs self-check: `scripts/check-docs.sh`
+- Docs self-check: `scripts/check-docs.sh` (includes `scripts/check_egui_comment_versions.py` for stale `egui 0.NN` comment pins vs `Cargo.toml`)
 - Coverage gate: `cargo llvm-cov --locked --fail-under-lines 74 --ignore-filename-regex '(^|/)src/(views|capture)\.rs$'`
 - Vault guard: `scripts/check-vault-paths.sh`
 - Windows ship manifest: `scripts/check_windows_ship_manifest.py` (fixture mode: `--fixtures`; compares `scripts/package-windows.ps1` and `installer/Cofferly.iss`, zip-only except `START-HERE.txt`)
