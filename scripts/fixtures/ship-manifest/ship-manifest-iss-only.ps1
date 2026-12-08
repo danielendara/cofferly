@@ -1,0 +1,1 @@
+Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination $packageDir

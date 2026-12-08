@@ -40,6 +40,12 @@ jobs:
           chmod +x scripts/check-docs.sh
           ./scripts/check-docs.sh
 
+      - name: Windows ship-manifest parity
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/check_windows_ship_manifest.py
+          python3 scripts/check_windows_ship_manifest.py --fixtures
+
       - name: Egui comment version fixture checks
         if: runner.os == 'Linux'
         run: python3 scripts/check_egui_comment_versions.py --spec
