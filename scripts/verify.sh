@@ -69,6 +69,11 @@ python3 scripts/check_windows_ship_manifest.py --fixtures
 
 step 3/9 "docs self-check"
 ./scripts/check-docs.sh
+if command -v node >/dev/null; then
+  node --test scripts/pr-body-check.spec.mjs
+else
+  echo "node not found; skipping the PR body lint test"
+fi
 
 step 4/9 "format"
 cargo fmt -- --check
