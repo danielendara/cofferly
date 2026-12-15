@@ -34,6 +34,11 @@ function purposeSection(body) {
   return m ? m[1] : (body.match(/^##\s+Purpose\s*\n([\s\S]*)$/im)?.[1] ?? '');
 }
 
+function fieldText(text) {
+  const value = text.trim();
+  return /^<[^<>]*>$/.test(value) ? '' : value;
+}
+
 function fieldLine(section, label) {
   const esc = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const m = section.match(
@@ -42,18 +47,34 @@ function fieldLine(section, label) {
       'i'
     )
   );
-  return m ? m[1].trim() : '';
+  return m ? fieldText(m[1]) : '';
+}
+
+function valueAndPriority(section) {
+  const valueLine = fieldLine(section, 'Value');
+  const inline = valueLine.match(/^(?:(.*)\s+)?\*{0,2}Priority\*{0,2}:\*{0,2}\s*(.*)$/i);
+  const value = inline ? (inline[1] ?? '') : valueLine;
+  const priority = fieldLine(section, 'Priority') || inline?.[2] || '';
+  return {
+    value: /^High\s*\|\s*Medium\s*\|\s*Low\b/i.test(value)
+      ? undefined
+      : value.match(/^(High|Medium|Low)\b/i)?.[1].toLowerCase(),
+    priority: /^P1\s*\|\s*P2\s*\|\s*P3$/.test(priority)
+      ? undefined
+      : priority.match(/^(P[123])\b/)?.[1],
+  };
 }
 
 export function purposeFieldErrors(body) {
   const s = purposeSection(stripHtmlComments(body));
   const errors = [];
   const why = fieldLine(s, 'Why');
+  const { value, priority } = valueAndPriority(s);
   if (!/\S/.test(why)) errors.push('Purpose field Why is missing or empty');
-  if (!/^(High|Medium|Low)\b/i.test(fieldLine(s, 'Value'))) {
+  if (!value) {
     errors.push('Purpose field Value must be High, Medium, or Low');
   }
-  if (!/^P[123]\b/.test(fieldLine(s, 'Priority'))) {
+  if (!priority) {
     errors.push('Purpose field Priority must be P1, P2, or P3');
   }
   if (!/\S/.test(fieldLine(s, 'Outcome achieved'))) {
@@ -74,8 +95,7 @@ export function labelErrors(body, labels) {
   const errors = [];
   const names = (labels ?? []).map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean);
   const s = purposeSection(stripHtmlComments(body ?? ''));
-  const blockValue = fieldLine(s, 'Value').match(/^(High|Medium|Low)\b/i)?.[1].toLowerCase();
-  const blockPriority = fieldLine(s, 'Priority').match(/^(P[123])\b/)?.[1];
+  const { value: blockValue, priority: blockPriority } = valueAndPriority(s);
   const pick = (prefix, allowed, expected) => {
     const found = names.filter((n) => n.toLowerCase().startsWith(`${prefix}:`));
     if (found.length !== 1) {
@@ -103,7 +123,8 @@ export function isExemptFromFullBody({ author, title, body }) {
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('<!--') && !/^#/.test(l));
-  return lines.length === 1 && /^\*{0,2}Why\*{0,2}:\*{0,2}\s+\S/.test(lines[0]);
+  const why = lines.length === 1 && lines[0].match(/^\*{0,2}Why\*{0,2}:\*{0,2}\s+(\S.*)/);
+  return Boolean(why && fieldText(stripHtmlComments(why[1])));
 }
 
 export function checkPrBody({ body, author, title, labels }) {

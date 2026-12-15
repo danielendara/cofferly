@@ -21,10 +21,15 @@ jobs:
       - name: Checkout (script only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: scripts/pr-body-check.mjs
+          sparse-checkout: |
+            scripts/pr-body-check*.mjs
+            .github/pull_request_template.md
           sparse-checkout-cone-mode: false
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Test the PR body lint
+        run: node --test scripts/pr-body-check.spec.mjs
 
       - name: Lint PR body and labels
         run: node scripts/pr-body-check.mjs
