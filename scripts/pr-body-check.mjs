@@ -2,7 +2,6 @@
 /**
  * PR body lint: the ## Purpose block (Why, Value, Priority, Outcome achieved, Proof, Risk and rollback)
  * plus exactly one priority:P1|P2|P3 and one value:high|medium|low label that match the block.
- * Ported from phasmly scripts/pr-body-check.mjs (phasmly PR #899), minus phasmly's verify/template checks.
  * Dependabot / Renovate PRs and one-line chores are exempt. Inputs come from env (set by the workflow):
  * PR_BODY, PR_TITLE, PR_AUTHOR, PR_LABELS (JSON array of label names).
  * Run the test: node --test scripts/pr-body-check.spec.mjs

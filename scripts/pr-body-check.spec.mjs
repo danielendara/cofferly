@@ -3,52 +3,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { checkPrBody } from './pr-body-check.mjs';
 
-// Embedded copy of phasmly-template-fixture.md for repos without a template.
-const PHASMLY_TEMPLATE = `## Purpose
-- Why: <one plain sentence; may carry over from the issue>
-- Value: High | Medium | Low — <what we gain or avoid>
-- Priority: P1 | P2 | P3
-- Outcome achieved: <past tense, plain words>
-- Human-readable proof: <what a person can now see or check: screenshot, header, short live check>
-- Risk and rollback: <revert this PR, or migration/undo note>
-
-## Why
-
-<!-- The reasoning. What user need or technical debt prompted this? -->
-
-## Verification
-<!-- Paste the tail of npm run verify (same as scripts/verify.sh) in a fenced code block; it must end with ===== verify: ALL STEPS PASSED =====. Add a Mutation proof line (break → failing test/check → restore → pass). State "No migration" or "MIGRATION FIRST" (with the exact step). Docs/config-only PRs: replace this entire section body with exactly N/A: docs/config-only (no other text). -->
-
-No migration.
-
-## What changed
-
-<!-- Brief description of the change. What problem does it solve? -->
-
-## How tested
-
-<!-- How did you verify this works? -->
-
-- [ ] Tested locally with \`npm run dev\`
-- [ ] Tested on the preview URL (Workers Builds preview)
-- [ ] Mobile tested (if UI change)
-
-## Checklist
-
-- [ ] Type-check passes (\`npm run typecheck\`)
-- [ ] Lint passes (\`npm run lint\`)
-- [ ] Tests pass with coverage floors (\`npm run test:coverage\`)
-- [ ] Production build + CSP/prerender/hydration guards pass (\`npm run build\`)
-- [ ] Playwright runtime smoke passes when the change touches a cross-process user journey (\`npm run e2e\`)
-- [ ] No secrets in the diff
-- [ ] Conventional commit format on commits
-- [ ] Updated relevant docs (README / INFRASTRUCTURE / DESIGN / CONTEXT / AGENTS) if needed
-- [ ] **New schema migration?** Apply it to prod **before merging** — \`npm run db:migrate:remote\` (Workers Builds ships code but does NOT run migrations; merge-first means the new code 500s until the schema catches up). Involved/destructive? Back up + apply deliberately — see INFRASTRUCTURE.md §2.
-
-## Screenshots / preview
-
-<!-- For UI changes, drop a screenshot or paste the preview URL -->
-`;
 const specDir = new URL('./', import.meta.url);
 const repoRoot = specDir.pathname.endsWith('/scripts/') ? new URL('../', specDir) : specDir;
 const templatePath = [
@@ -56,7 +10,12 @@ const templatePath = [
   '.github/PULL_REQUEST_TEMPLATE.md',
   '.github/PULL_REQUEST_TEMPLATE/pull_request_template.md',
 ].map((path) => new URL(path, repoRoot)).find((path) => existsSync(path));
-const template = templatePath ? readFileSync(templatePath, 'utf8') : PHASMLY_TEMPLATE;
+if (!templatePath) {
+  throw new Error(
+    'PR body spec requires a repo template at .github/pull_request_template.md (or an alternate path listed in this file).',
+  );
+}
+const template = readFileSync(templatePath, 'utf8');
 
 const body = (extra = '') =>
   '## Purpose\n' +
@@ -133,7 +92,7 @@ test('template comments do not count as field text', () => {
 });
 
 test('unedited PR template fails with priority:P1 and value:high', () => {
-  assert.ok(templatePath || template === PHASMLY_TEMPLATE);
+  assert.ok(templatePath);
   assert.match(template, /^## Purpose\b/m);
   assert.equal(run({ body: template, labels: ['priority:P1', 'value:high'] }).ok, false);
 });
