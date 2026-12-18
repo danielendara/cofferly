@@ -193,7 +193,7 @@ pub fn parse_ledger_date(input: &str) -> Result<NaiveDate, String> {
     let date = NaiveDate::parse_from_str(trimmed, "%m/%d/%Y")
         .or_else(|_| NaiveDate::parse_from_str(trimmed, "%Y-%m-%d"))
         .map_err(|_| {
-            "Enter a date as MM/DD/YYYY (08/21/2026) or ISO %Y-%m-%d (2026-08-21).".to_owned()
+            "Enter a date as MM/DD/YYYY (08/21/2026) or ISO YYYY-MM-DD (2026-08-21).".to_owned()
         })?;
     // chrono's `%Y` accepts 1-4 digits, so "10/08/26" parses as year 0026.
     if date.year() < 1900 {
@@ -754,7 +754,7 @@ mod tests {
         );
         assert_eq!(
             parse_ledger_date("not a date").unwrap_err(),
-            "Enter a date as MM/DD/YYYY (08/21/2026) or ISO %Y-%m-%d (2026-08-21)."
+            "Enter a date as MM/DD/YYYY (08/21/2026) or ISO YYYY-MM-DD (2026-08-21)."
         );
     }
 
