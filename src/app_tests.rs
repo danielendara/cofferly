@@ -2380,7 +2380,7 @@ fn entry_validation_moves_focus_to_the_first_invalid_field() {
     assert_eq!(app.pending_entry_focus, Some(EntryFormField::Date));
     assert_eq!(
         app.status.text,
-        "Enter a date as MM/DD/YYYY (08/21/2026) or ISO %Y-%m-%d (2026-08-21)."
+        "Enter a date as MM/DD/YYYY (08/21/2026) or ISO YYYY-MM-DD (2026-08-21)."
     );
     assert_eq!(app.status.severity, StatusSeverity::Error);
     assert!(app.selected_wallet().entries.is_empty());
@@ -2731,7 +2731,8 @@ fn add_entry_accepts_iso_dates_and_focuses_date_on_failure() {
 
     assert_eq!(app.pending_entry_focus, Some(EntryFormField::Date));
     assert!(app.status.text.contains("MM/DD/YYYY"));
-    assert!(app.status.text.contains("%Y-%m-%d"));
+    assert!(app.status.text.contains("YYYY-MM-DD"));
+    assert!(!app.status.text.contains('%'));
     assert_eq!(app.status.severity, StatusSeverity::Error);
 }
 
