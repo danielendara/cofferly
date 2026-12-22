@@ -30,7 +30,7 @@ GitHub Actions CI is necessary but not sufficient: it does not run the full `scr
 ## Pull Request Checklist
 
 - `scripts/verify.sh` passes locally.
-- The app still opens to the Coffer Story (or Legacy PIN migration) unlock screen.
+- The app still opens to the unlock screen for its vault: Coffer Rotunda, Coffer Story, or Legacy PIN migration.
 - Public files do not contain real child names or private family data.
 - README or release docs are updated when behavior changes.
 

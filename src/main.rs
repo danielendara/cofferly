@@ -41,6 +41,8 @@ const AUTO_LOCK_WARN: Duration = Duration::from_secs(2 * 60);
 /// Escalating delays after consecutive failed unlock attempts. This slows automated UI
 /// guessing without creating a permanent lockout for a parent.
 const UNLOCK_COOLDOWN_MINUTES: [u64; 6] = [1, 2, 5, 15, 30, 60];
+const OPEN_ELSEWHERE: &str =
+    "Cofferly is already open in another window. Changes are disabled in this one.";
 const UI_STATE_KEY: &str = "cofferly/ui_state";
 
 use crypto::{SessionCrypto, VaultSession};
@@ -55,7 +57,7 @@ use io::{
 };
 use money::{format_money, format_money_input, parse_dollars_to_cents};
 use rotunda_enroll::{Enrollment, LayoutBudget};
-use rotunda_unlock::{forget_typed_recovery_code, RotundaUnlock};
+use rotunda_unlock::{forget_typed_recovery_code, RotundaUnlock, RESTORE_LAYOUT_PROMPT};
 use theme::{
     app_icon, balance_color, configure_style, wallet_card_chrome, WALLET_CARD_HEIGHT,
     WALLET_PICKER_WIDTH,
@@ -245,10 +247,13 @@ struct UiState {
     last_backup: Option<String>,
     #[serde(default)]
     last_backup_predates_story: bool,
+    /// The last backup was made before the vault moved to the Rotunda.
+    #[serde(default)]
+    last_backup_predates_credential: bool,
 }
 
 /// A backup chosen for restore. Nothing on disk changes until its
-/// Coffer Story decrypts it and the parent confirms the replace.
+/// own key decrypts it and the parent confirms the replace.
 pub(crate) struct PendingRestore {
     pub(crate) file_name: String,
     bytes: Vec<u8>,
@@ -256,8 +261,19 @@ pub(crate) struct PendingRestore {
     pub(crate) replaces_wallets: usize,
     /// Lock screen to return to if the restore is cancelled.
     return_mode: LockMode,
-    /// Set once the backup's Coffer Story decrypts it: awaiting confirmation.
-    pub(crate) decrypted: Option<(AppData, SessionCrypto)>,
+    /// Entry screen to return to if the restore is cancelled. Meanwhile `rotunda` belongs to
+    /// the backup.
+    return_rotunda: Option<RotundaUnlock>,
+    /// Set once the backup's key decrypts it: awaiting confirmation.
+    pub(crate) decrypted: Option<(AppData, VaultSession)>,
+    /// That key was its Recovery Code, so a new layout is set up after the replace.
+    used_recovery_code: bool,
+}
+
+impl PendingRestore {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,8 +296,8 @@ pub(crate) enum LockMode {
     RecoveryShow,
     /// The new Recovery Code is typed back.
     RecoveryConfirm,
-    MigrateReveal,
-    MigrateConfirm,
+    /// An older vault is open: explain the move to the Rotunda before anything is created.
+    UpgradeIntro,
     ChangeReveal,
     ChangeConfirm,
 }
@@ -342,6 +358,15 @@ pub(crate) struct CofferlyApp {
     story_icon_textures: HashMap<&'static str, egui::TextureHandle>,
     parent_unlocked: bool,
     save_enabled: bool,
+    /// Another running copy of Cofferly holds the vault. Implies `!save_enabled`.
+    open_elsewhere: bool,
+    /// Held until exit; see `io::lock_vault`.
+    _vault_lock: Option<std::fs::File>,
+    /// "Not now" was chosen on the upgrade card. It stays away until the next launch.
+    upgrade_card_dismissed: bool,
+    /// Vaults kept by an upgrade that Settings offers to remove. Filled when a layout opens
+    /// the vault from the lock screen, never by the upgrade itself.
+    removable_pre_v4_copies: Vec<PathBuf>,
     /// True for the launch that copied `data.json`; keeps the recovery reminder
     /// visible after the parent proves the new vault can be decrypted.
     previous_data_backup_preserved: bool,
@@ -372,6 +397,7 @@ pub(crate) struct CofferlyApp {
     /// Date of the last verified backup, persisted via `UiState`.
     last_backup: Option<String>,
     last_backup_predates_story: bool,
+    last_backup_predates_credential: bool,
     /// Restore in progress; drives the lock screen while `Some`.
     restore: Option<PendingRestore>,
 }
@@ -384,7 +410,7 @@ enum BackgroundCryptoResult {
         outcome: Result<(AppData, envelope_v4::V4Session), envelope_v4::VaultError>,
     },
     Calibrated(Result<kdf::Calibration, kdf::KdfError>),
-    EnrollmentWrite(Result<rotunda_enroll::WrittenVault, io::V4WriteError>),
+    EnrollmentWrite(Result<rotunda_enroll::WrittenVault, io::VaultWriteError>),
     RestoreDecrypt(Result<(AppData, SessionCrypto), String>),
     StorySetup {
         lock_mode: LockMode,
@@ -408,7 +434,6 @@ enum StorySetupError {
         message: String,
     },
     SaveRewrap {
-        lock_mode: LockMode,
         message: String,
     },
 }
@@ -418,6 +443,7 @@ fn run_story_setup(
     secret: &str,
     data: &AppData,
     data_path: &Path,
+    expected: Option<&[u8]>,
     existing_session: Option<SessionCrypto>,
 ) -> Result<StorySetupSuccess, StorySetupError> {
     match lock_mode {
@@ -426,7 +452,7 @@ fn run_story_setup(
                 Ok(session) => Some(session),
                 Err(_) => return Err(StorySetupError::Establish),
             };
-            match io::save_encrypted(data_path, data, secret, &mut session_opt) {
+            match io::save_encrypted(data_path, expected, data, secret, &mut session_opt) {
                 Ok(encrypted) => {
                     let session = match session_opt {
                         Some(session) => session,
@@ -442,10 +468,12 @@ fn run_story_setup(
                         lock_mode,
                     })
                 }
-                Err(message) => Err(StorySetupError::SaveFresh { message }),
+                Err(err) => Err(StorySetupError::SaveFresh {
+                    message: err.to_string(),
+                }),
             }
         }
-        LockMode::MigrateConfirm | LockMode::ChangeConfirm => {
+        LockMode::ChangeConfirm => {
             let mut session = existing_session.expect("session checked before spawn");
             if let Err(message) = session.rewrap_for_secret(secret) {
                 return Err(StorySetupError::Rewrap {
@@ -454,13 +482,12 @@ fn run_story_setup(
                 });
             }
             let mut session_opt = Some(session);
-            match io::save_encrypted(data_path, data, secret, &mut session_opt) {
+            match io::save_encrypted(data_path, expected, data, secret, &mut session_opt) {
                 Ok(encrypted) => {
                     let session = match session_opt {
                         Some(session) => session,
                         None => {
                             return Err(StorySetupError::SaveRewrap {
-                                lock_mode,
                                 message: "Session missing after save.".into(),
                             });
                         }
@@ -471,7 +498,9 @@ fn run_story_setup(
                         lock_mode,
                     })
                 }
-                Err(message) => Err(StorySetupError::SaveRewrap { lock_mode, message }),
+                Err(err) => Err(StorySetupError::SaveRewrap {
+                    message: err.to_string(),
+                }),
             }
         }
         _ => unreachable!("caller validates lock mode"),
@@ -484,7 +513,21 @@ impl CofferlyApp {
         cleanup_temp_print_artifacts();
 
         let data_path = data_path();
-        let (preserved_previous_file, preparation_error) = match prepare_data_vault() {
+        // Everything below that touches the data folder needs the lock first.
+        let (vault_lock, open_elsewhere, lock_error) = match io::lock_vault(&data_path) {
+            Ok(io::VaultLock::Held(lock)) => (lock, false, None),
+            Ok(io::VaultLock::HeldElsewhere) => (None, true, None),
+            Err(err) => (None, false, Some(err)),
+        };
+        if vault_lock.is_some() {
+            io::sweep_orphaned_temp_files(&data_path);
+        }
+        let preparation = match lock_error {
+            Some(err) => Err(err),
+            None if open_elsewhere => Ok(io::DataVaultPreparation::default()),
+            None => prepare_data_vault(),
+        };
+        let (preserved_previous_file, preparation_error) = match preparation {
             Ok(preparation) => (preparation.preserved_previous_file, None),
             Err(err) => (None, Some(err)),
         };
@@ -535,12 +578,12 @@ impl CofferlyApp {
                 };
                 let message = if previous_data_backup_preserved {
                     if mode == LockMode::LegacyPin {
-                        "Copied encrypted data into vault.cofferly. The original data.json remains untouched as a backup. Enter the legacy PIN to enroll a Coffer Story."
+                        "Copied encrypted data into vault.cofferly. The original data.json remains untouched as a backup. Enter the legacy PIN to move to the Coffer Rotunda."
                     } else {
                         "Copied encrypted data into vault.cofferly. The original data.json remains untouched as a backup. Choose your Coffer Story to verify the vault."
                     }
                 } else if mode == LockMode::LegacyPin {
-                    "Enter the legacy 4-digit PIN to migrate to Coffer Story."
+                    "Enter the legacy PIN to move to the Coffer Rotunda."
                 } else {
                     "Choose your Coffer Story to unlock Cofferly."
                 };
@@ -554,18 +597,17 @@ impl CofferlyApp {
                     ),
                 )
             }
-        } else if rotunda_enroll::experimental_rotunda_enabled() {
+        } else {
             (
                 true,
                 LockMode::RotundaSetup,
                 Status::info("Set up Cofferly to get started."),
             )
+        };
+        let (save_enabled, status) = if open_elsewhere {
+            (false, Status::error(OPEN_ELSEWHERE))
         } else {
-            (
-                true,
-                LockMode::SetupReveal,
-                Status::info("Cofferly created a six-object Coffer Story for you."),
-            )
+            (save_enabled, status)
         };
         let data = default_app_data();
 
@@ -622,6 +664,10 @@ impl CofferlyApp {
             story_icon_textures,
             parent_unlocked: false,
             save_enabled,
+            open_elsewhere,
+            _vault_lock: vault_lock,
+            upgrade_card_dismissed: false,
+            removable_pre_v4_copies: Vec::new(),
             previous_data_backup_preserved,
             status,
             data_path,
@@ -642,6 +688,7 @@ impl CofferlyApp {
             temp_artifact_paths: Vec::new(),
             last_backup: restored.last_backup_date,
             last_backup_predates_story: restored.last_backup_predates_story,
+            last_backup_predates_credential: restored.last_backup_predates_credential,
             restore: None,
         }
     }
@@ -814,9 +861,11 @@ impl CofferlyApp {
 
         if !self.save_enabled {
             self.clear_pin_digits();
-            self.set_status_err(
-                "Cannot unlock while the saved data file is unreadable or unsupported.",
-            );
+            self.set_status_err(if self.open_elsewhere {
+                OPEN_ELSEWHERE
+            } else {
+                "Cannot unlock while the saved data file is unreadable or unsupported."
+            });
             return;
         }
 
@@ -931,10 +980,9 @@ impl CofferlyApp {
         self.reset_pin_failures();
         self.refresh_draft_date_on(today);
         if legacy {
-            self.lock_mode = LockMode::MigrateReveal;
-            self.pending_story = story::generate().ok();
+            self.lock_mode = LockMode::UpgradeIntro;
             self.set_status_info(
-                "Legacy PIN accepted. Enroll your Coffer Story to finish migration.",
+                "Legacy PIN accepted. Set up the Coffer Rotunda to finish migration.",
             );
             None
         } else {
@@ -994,7 +1042,14 @@ impl CofferlyApp {
         let mut parts = Vec::new();
         if !posted.is_empty() {
             let secret = save_secret_for(&self.session, &next);
-            match save_vault(&self.data_path, &next, &secret, &mut self.session) {
+            let saved = save_vault(
+                &self.data_path,
+                self.raw_bytes.as_deref(),
+                &next,
+                &secret,
+                &mut self.session,
+            );
+            match saved {
                 Ok(encrypted) => {
                     self.raw_bytes = Some(encrypted);
                     self.data = next;
@@ -1062,7 +1117,8 @@ impl CofferlyApp {
                         self.apply_enrollment_write(outcome)
                     }
                     BackgroundCryptoResult::RestoreDecrypt(outcome) => {
-                        self.apply_restore_decrypt(outcome)
+                        let outcome = outcome.map(|(data, session)| (data, session.into()));
+                        self.apply_restore_decrypt(outcome, false)
                     }
                     BackgroundCryptoResult::StorySetup { lock_mode, outcome } => {
                         if self.lock_mode != lock_mode {
@@ -1105,7 +1161,11 @@ impl CofferlyApp {
         }
         self.clear_pin_digits();
         self.end_enrollment();
+        if self.lock_mode == LockMode::UpgradeIntro {
+            self.lock_mode = self.locked_screen();
+        }
         self.leave_rotunda_screen();
+        self.removable_pre_v4_copies.clear();
         self.cleanup_temp_artifacts();
         self.set_status_info("Locked. Unlock parent mode to make changes.");
     }
@@ -1229,25 +1289,12 @@ impl CofferlyApp {
         self.set_status_info("Coffer Story unchanged.");
     }
 
-    /// Cancels a legacy-PIN-to-Coffer-Story migration entirely, dropping the
-    /// in-memory session and returning to the PIN screen. Mirrors what the
-    /// failed-save path in `confirm_story_setup` already does.
-    pub(crate) fn cancel_story_migration(&mut self) {
-        self.session = None;
-        self.pending_story = None;
-        self.clear_pin_digits();
-        self.reset_story_entry();
-        self.lock_mode = LockMode::LegacyPin;
-        self.set_status_info("Migration cancelled. Enter the legacy PIN to unlock.");
-    }
-
     /// Returns from a confirm step to the matching reveal step so the parent
     /// can look at the story again. The pending story stays in memory by
     /// design until a successful (or cancelled) confirm.
     pub(crate) fn back_to_story_reveal(&mut self) {
         self.lock_mode = match self.lock_mode {
             LockMode::SetupConfirm => LockMode::SetupReveal,
-            LockMode::MigrateConfirm => LockMode::MigrateReveal,
             LockMode::ChangeConfirm => LockMode::ChangeReveal,
             other => other,
         };
@@ -1321,12 +1368,12 @@ impl CofferlyApp {
 
         let lock_mode = self.lock_mode;
         match lock_mode {
-            LockMode::SetupConfirm | LockMode::MigrateConfirm | LockMode::ChangeConfirm => {}
+            LockMode::SetupConfirm | LockMode::ChangeConfirm => {}
             _ => return,
         }
 
         let existing_session = match lock_mode {
-            LockMode::MigrateConfirm | LockMode::ChangeConfirm => match self.session.take() {
+            LockMode::ChangeConfirm => match self.session.take() {
                 Some(VaultSession::Story(session)) => Some(session),
                 other => {
                     self.session = other;
@@ -1341,12 +1388,20 @@ impl CofferlyApp {
 
         let data = self.data.clone();
         let data_path = self.data_path.clone();
+        let expected = self.raw_bytes.clone();
         self.unlocking = true;
         self.set_status_info("Saving Coffer Story…");
         let (tx, rx) = std::sync::mpsc::channel();
         self.unlock_rx = Some(rx);
         std::thread::spawn(move || {
-            let outcome = run_story_setup(lock_mode, &secret, &data, &data_path, existing_session);
+            let outcome = run_story_setup(
+                lock_mode,
+                &secret,
+                &data,
+                &data_path,
+                expected.as_deref(),
+                existing_session,
+            );
             let _ = tx.send(BackgroundCryptoResult::StorySetup { lock_mode, outcome });
         });
     }
@@ -1363,7 +1418,7 @@ impl CofferlyApp {
                 self.reset_pin_failures();
                 self.set_status_ok("Coffer Story saved. Parent mode unlocked.");
             }
-            LockMode::MigrateConfirm | LockMode::ChangeConfirm => {
+            LockMode::ChangeConfirm => {
                 self.data.parent_pin.clear();
                 self.parent_unlocked = true;
                 self.lock_mode = LockMode::Story;
@@ -1371,14 +1426,9 @@ impl CofferlyApp {
                 self.reset_story_entry();
                 self.reset_pin_failures();
                 self.last_backup_predates_story = self.last_backup.is_some();
-                let message = if success.lock_mode == LockMode::MigrateConfirm {
-                    "Coffer Story enrolled. Legacy PIN no longer unlocks this file."
-                } else {
-                    "Coffer Story changed. The previous story no longer unlocks this file."
-                };
-                self.set_status_ok(format!(
-                    "{message} Make a fresh backup in Settings → Backup."
-                ));
+                self.set_status_ok(
+                    "Coffer Story changed. The previous story no longer unlocks this file. Make a fresh backup in Settings → Backup.",
+                );
             }
             _ => {}
         }
@@ -1392,19 +1442,15 @@ impl CofferlyApp {
             }
             StorySetupError::Rewrap { message, session } => {
                 self.session = Some((*session).into());
-                self.set_status_err(format!("Could not prepare migration: {message}"));
+                self.set_status_err(format!("Could not prepare the new Coffer Story: {message}"));
             }
             StorySetupError::SaveFresh { message } => {
                 self.session = None;
                 self.set_status_err(format!("Could not save new Coffer Story: {message}"));
             }
-            StorySetupError::SaveRewrap { lock_mode, message } => {
+            StorySetupError::SaveRewrap { message } => {
                 self.session = None;
-                self.lock_mode = if lock_mode == LockMode::MigrateConfirm {
-                    LockMode::LegacyPin
-                } else {
-                    LockMode::Story
-                };
+                self.lock_mode = LockMode::Story;
                 self.clear_pin_digits();
                 self.reset_story_entry();
                 self.set_status_err(format!(
@@ -1427,7 +1473,7 @@ impl CofferlyApp {
             return;
         }
         match self.lock_mode {
-            LockMode::SetupConfirm | LockMode::MigrateConfirm | LockMode::ChangeConfirm => {
+            LockMode::SetupConfirm | LockMode::ChangeConfirm => {
                 if self
                     .pending_story
                     .as_ref()
@@ -1486,6 +1532,7 @@ impl CofferlyApp {
 
     pub(crate) fn select_story_object(&mut self, id: &'static str) {
         if self.unlocking
+            || self.open_elsewhere
             || self.unlock_cooldown_remaining().is_some()
             || self.story_selections.len() >= story::STORY_LENGTH
             || self.story_selections.contains(&id)
@@ -2513,6 +2560,7 @@ impl CofferlyApp {
             Ok(()) => {
                 self.last_backup = Some(format_ledger_date(Local::now().date_naive()));
                 self.last_backup_predates_story = false;
+                self.last_backup_predates_credential = false;
                 self.set_status_ok(format!(
                     "Backed up the encrypted vault to {} and verified the copy.",
                     dest.display()
@@ -2531,6 +2579,7 @@ impl CofferlyApp {
     /// install's lock screen, never over a locked vault nobody has opened.
     pub(crate) fn can_start_restore(&self) -> bool {
         !self.unlocking
+            && !self.open_elsewhere
             && self.restore.is_none()
             && (self.parent_unlocked
                 || (self.raw_bytes.is_none()
@@ -2540,7 +2589,7 @@ impl CofferlyApp {
                     )))
     }
 
-    /// "Restore from backup…": native open dialog, then the backup's Coffer Story.
+    /// "Restore from backup…": native open dialog, then the backup's own key.
     pub(crate) fn restore_from_backup(&mut self) {
         if !self.can_start_restore() {
             return;
@@ -2557,7 +2606,7 @@ impl CofferlyApp {
     }
 
     /// Validates the chosen file and switches the lock screen to asking for
-    /// that backup's Coffer Story. Nothing on disk changes here.
+    /// that backup's Coffer Story, or its layout or Recovery Code. Nothing on disk changes here.
     pub(crate) fn begin_restore_from(&mut self, path: &Path) {
         if !self.can_start_restore() {
             return;
@@ -2569,6 +2618,17 @@ impl CofferlyApp {
                 return;
             }
         };
+        let screen = if bytes.first() == Some(&crypto::VAULT_V4_VERSION) {
+            match RotundaUnlock::for_vault(&bytes) {
+                Ok(screen) => Some(screen),
+                Err(err) => {
+                    self.set_status_err(format!("Restore failed: {err}"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let replaces_wallets = if self.parent_unlocked {
             self.data.wallets.len()
         } else {
@@ -2578,6 +2638,12 @@ impl CofferlyApp {
             self.lock_parent();
         }
         let return_mode = self.lock_mode;
+        let (lock_mode, prompt) = if screen.is_some() {
+            (LockMode::RotundaUnlock, RESTORE_LAYOUT_PROMPT)
+        } else {
+            (LockMode::Story, "Choose the Coffer Story for this backup.")
+        };
+        let return_rotunda = std::mem::replace(&mut self.rotunda, screen);
         self.restore = Some(PendingRestore {
             file_name: path
                 .file_name()
@@ -2586,14 +2652,20 @@ impl CofferlyApp {
             bytes,
             replaces_wallets,
             return_mode,
+            return_rotunda,
             decrypted: None,
+            used_recovery_code: false,
         });
-        self.lock_mode = LockMode::Story;
+        self.lock_mode = lock_mode;
         self.reset_story_entry();
-        self.set_status_info("Choose the Coffer Story for this backup.");
+        self.set_status_info(prompt);
     }
 
-    fn apply_restore_decrypt(&mut self, outcome: Result<(AppData, SessionCrypto), String>) {
+    fn apply_restore_decrypt(
+        &mut self,
+        outcome: Result<(AppData, VaultSession), String>,
+        used_recovery_code: bool,
+    ) {
         self.reset_story_entry();
         let Some(restore) = self.restore.as_mut() else {
             return;
@@ -2602,6 +2674,7 @@ impl CofferlyApp {
             Ok(decrypted) => {
                 let count = decrypted.0.wallets.len();
                 restore.decrypted = Some(decrypted);
+                restore.used_recovery_code = used_recovery_code;
                 self.reset_pin_failures();
                 self.set_status_info(format!(
                     "Backup unlocked: {} in this backup. Check them, then confirm the restore.",
@@ -2618,6 +2691,7 @@ impl CofferlyApp {
         }
         if let Some(restore) = self.restore.take() {
             self.lock_mode = restore.return_mode;
+            self.rotunda = restore.return_rotunda;
         }
         self.reset_story_entry();
         self.set_status_info("Restore cancelled. Nothing on this PC was changed.");
@@ -2637,15 +2711,14 @@ impl CofferlyApp {
             return;
         };
         let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-        match io::restore_vault(&self.data_path, &restore.bytes, &stamp) {
+        let expected = self.raw_bytes.as_deref();
+        match io::restore_vault(&self.data_path, expected, &restore.bytes, &stamp) {
             Ok(kept) => {
                 let count = data.wallets.len();
                 self.raw_bytes = Some(restore.bytes);
                 self.save_enabled = true;
-                // Only Coffer Story backups can be opened here so far.
-                self.rotunda = None;
-                self.lock_mode = LockMode::Story;
-                let allowance = self.apply_unlock(data, session);
+                self.removable_pre_v4_copies.clear();
+                self.lock_mode = self.locked_screen();
                 let kept = kept
                     .and_then(|path| {
                         path.file_name()
@@ -2658,10 +2731,28 @@ impl CofferlyApp {
                     wallet_count_label(count),
                     restore.file_name
                 );
-                self.set_status_with_allowance(&restored, allowance.as_ref());
+                match session {
+                    // As after any Recovery Code unlock, a new layout comes first.
+                    VaultSession::V4(session) if restore.used_recovery_code => {
+                        self.begin_layout_replacement(data, *session);
+                        self.status.text = format!("{restored} {}", self.status.text);
+                    }
+                    session => {
+                        let allowance = self.apply_unlock(data, session);
+                        self.set_status_with_allowance(&restored, allowance.as_ref());
+                    }
+                }
+            }
+            Err(io::VaultWriteError::NotRestored(err)) => {
+                self.lock_mode = restore.return_mode;
+                self.rotunda = restore.return_rotunda;
+                self.set_status_err(format!(
+                    "Restore failed: {err}. The vault from before is kept as vault.pre-restore-{stamp}.cofferly."
+                ));
             }
             Err(err) => {
                 self.lock_mode = restore.return_mode;
+                self.rotunda = restore.return_rotunda;
                 self.reset_story_entry();
                 self.set_status_err(format!(
                     "Restore failed: {err}. The vault on this PC was not changed."
@@ -2729,7 +2820,14 @@ impl CofferlyApp {
     }
 
     fn save_encrypted_data_and_refresh_ref(&mut self, pin: &str) -> Result<(), String> {
-        let encrypted = save_vault(&self.data_path, &self.data, pin, &mut self.session)?;
+        let encrypted = save_vault(
+            &self.data_path,
+            self.raw_bytes.as_deref(),
+            &self.data,
+            pin,
+            &mut self.session,
+        )
+        .map_err(|err| err.to_string())?;
         self.raw_bytes = Some(encrypted);
         Ok(())
     }
@@ -2758,6 +2856,7 @@ impl eframe::App for CofferlyApp {
             last_entry_kind: self.draft.kind,
             last_backup: self.last_backup.clone(),
             last_backup_predates_story: self.last_backup_predates_story,
+            last_backup_predates_credential: self.last_backup_predates_credential,
         };
         eframe::set_value(storage, UI_STATE_KEY, &state);
     }
@@ -2876,8 +2975,11 @@ impl eframe::App for CofferlyApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.set_width(WALLET_PICKER_WIDTH);
-                    self.status_area(ui);
+                    ui.vertical(|ui| {
+                        ui.set_width(WALLET_PICKER_WIDTH);
+                        self.status_area(ui);
+                    });
+                    self.upgrade_card(ui);
                 });
             });
 
@@ -3145,6 +3247,7 @@ struct RestoredUiState {
     entry_kind: EntryKind,
     last_backup_date: Option<String>,
     last_backup_predates_story: bool,
+    last_backup_predates_credential: bool,
 }
 
 impl Default for RestoredUiState {
@@ -3155,6 +3258,7 @@ impl Default for RestoredUiState {
             entry_kind: EntryKind::default(),
             last_backup_date: None,
             last_backup_predates_story: false,
+            last_backup_predates_credential: false,
         }
     }
 }
@@ -3179,6 +3283,7 @@ fn restore_ui_state(storage: Option<&dyn eframe::Storage>, wallet_count: usize) 
         entry_kind: state.last_entry_kind,
         last_backup_date: state.last_backup,
         last_backup_predates_story: state.last_backup_predates_story,
+        last_backup_predates_credential: state.last_backup_predates_credential,
     }
 }
 

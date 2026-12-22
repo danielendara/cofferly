@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 
 #[path = "rotunda_enroll_ui_tests.rs"]
 mod enrollment;
+#[path = "rotunda_upgrade_ui_tests.rs"]
+mod upgrade;
 
 const FOX_AT: &str = "Cobalt Gate, Floor pedestal";
 const LAYOUT: [(&str, &str); 4] = [

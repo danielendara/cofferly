@@ -384,6 +384,29 @@ impl V4Session {
         Ok(out)
     }
 
+    /// Whether `key` decrypts the contents of `vault`, whichever slots it has.
+    #[cfg(test)]
+    pub(crate) fn data_key_opens(key: &[u8; KEY_LEN], vault: &[u8]) -> bool {
+        let header = Header::decode(&mut &*vault).unwrap();
+        let session = Self {
+            dek: Zeroizing::new(*key),
+            header,
+        };
+        session.reopen(vault).is_ok()
+    }
+
+    /// The contents of a file sealed by this session, read with the key already in memory.
+    /// Runs no KDF, so it says nothing about the credentials.
+    pub fn reopen(&self, vault: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let mut input = vault;
+        let header = Header::decode(&mut input)?;
+        let payload_nonce: [u8; NONCE_LEN] = take(&mut input)?;
+        if header.encode() != self.header.encode() {
+            return Err(VaultError::Damaged);
+        }
+        unseal(&self.dek, &payload_nonce, input, &header.payload_aad()).ok_or(VaultError::Damaged)
+    }
+
     /// The same vault with its Rotunda slot rewritten for a new layout. The data key and the
     /// Recovery Code slot do not change. Runs Argon2id once.
     ///

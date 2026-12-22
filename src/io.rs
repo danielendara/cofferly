@@ -1,4 +1,5 @@
-use std::fs;
+use std::fmt;
+use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,56 @@ fn app_data_base() -> PathBuf {
     dirs::data_local_dir()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The single-writer lock next to the vault, as found at startup.
+#[derive(Debug)]
+pub enum VaultLock {
+    /// This process may write the vault for as long as it keeps the file open. `None` when
+    /// the file system has no locks; the check before every write still applies.
+    Held(Option<File>),
+    /// Another running copy of Cofferly holds it.
+    HeldElsewhere,
+}
+
+/// Takes the lock at `vault.cofferly.lock`. The system releases it when the process ends,
+/// however it ends, so the file is left in place.
+pub fn lock_vault(vault_path: &Path) -> Result<VaultLock, String> {
+    let path = vault_path.with_file_name(format!("{DATA_FILE_NAME}.lock"));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
+    }
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| format!("Could not open {}: {err}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(VaultLock::Held(Some(file))),
+        Err(TryLockError::WouldBlock) => Ok(VaultLock::HeldElsewhere),
+        Err(TryLockError::Error(err)) if err.kind() == ErrorKind::Unsupported => {
+            Ok(VaultLock::Held(None))
+        }
+        Err(TryLockError::Error(err)) => Err(format!("Could not lock {}: {err}", path.display())),
+    }
+}
+
+/// Deletes temp files that a write left behind when the process or computer stopped. They
+/// hold only encrypted bytes. Call it only while holding the lock: another copy of Cofferly
+/// could be writing one.
+pub fn sweep_orphaned_temp_files(vault_path: &Path) {
+    let Some(entries) = vault_path.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_temp = entry.file_name().to_string_lossy().starts_with(".tmp");
+        if is_temp && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Write vault bytes atomically (also used by the screenshot capture helper).
@@ -205,63 +256,130 @@ pub fn open_backup(bytes: &[u8], secret: &str) -> Result<(AppData, SessionCrypto
     })
 }
 
-/// Replace the vault at `current_path` with `backup_bytes`.
+/// Replace the vault at `current_path` with `backup_bytes`, but only while it still holds
+/// `expected` (`None`: there is no vault yet).
 ///
 /// The current vault (if any) is first kept next to it as
 /// `vault.pre-restore-<stamp>.cofferly` and verified; the replace itself is
 /// atomic. Any failure before the replace leaves the current vault untouched,
-/// and a failed read-back after it puts the original bytes back. Returns the
+/// and a failure after it puts the original bytes back. Returns the
 /// pre-restore copy's path.
 pub fn restore_vault(
     current_path: &Path,
+    expected: Option<&[u8]>,
     backup_bytes: &[u8],
     stamp: &str,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, VaultWriteError> {
     if !crate::crypto::is_current_format(backup_bytes) {
-        return Err("The backup is not a supported encrypted Cofferly file".to_owned());
+        return Err("The backup is not a supported encrypted Cofferly file"
+            .to_owned()
+            .into());
     }
 
-    let current = load_raw(current_path)?;
-    let pre_restore_path = match &current {
-        Some(current_bytes) => {
-            let parent = current_path.parent().ok_or_else(|| {
-                format!(
-                    "Could not find parent folder for {}",
-                    current_path.display()
-                )
-            })?;
-            let path = parent.join(format!("vault.pre-restore-{stamp}.cofferly"));
-            write_new_atomically(&path, current_bytes).map_err(|err| {
-                format!(
-                    "Could not keep a copy of the current vault at {}: {err}",
-                    path.display()
-                )
-            })?;
-            if load_raw(&path)?.as_deref() != Some(current_bytes.as_slice()) {
-                return Err(format!(
-                    "Could not verify the copy of the current vault at {}",
-                    path.display()
-                ));
-            }
-            Some(path)
-        }
-        None => None,
+    require_unchanged(current_path, expected)?;
+    let kept = expected
+        .map(|current| keep_copy(current_path, "pre-restore", stamp, current))
+        .transpose()?;
+    replace_verified(current_path, expected, backup_bytes)?;
+    Ok(kept)
+}
+
+const PRE_V4_PREFIX: &str = "vault.pre-v4-";
+const VAULT_SUFFIX: &str = ".cofferly";
+
+pub struct MigratedVault {
+    pub bytes: Vec<u8>,
+    /// The copy of the vault as it was before.
+    pub kept: PathBuf,
+}
+
+/// Replaces the version 2 or 3 vault at `path` with a version 4 one holding `data`.
+///
+/// `session` must be new: its data key and vault id belong to this vault alone. In order:
+/// 1. the file must still hold `expected`;
+/// 2. it is copied to `vault.pre-v4-<stamp>.cofferly` and the copy is read back;
+/// 3. the new vault is built and checked in memory;
+/// 4. it replaces the file atomically, the folder is synced, and the file is read back.
+///
+/// On an error the file holds `expected` again, except after `NotRestored`. A process that
+/// is stopped at any point leaves either the old or the new vault, complete.
+pub fn migrate_to_v4(
+    path: &Path,
+    expected: &[u8],
+    data: &AppData,
+    session: &V4Session,
+    stamp: &str,
+) -> Result<MigratedVault, VaultWriteError> {
+    require_unchanged(path, Some(expected))?;
+    let kept = keep_copy(path, "pre-v4", stamp, expected)?;
+
+    let json = to_json(data)?;
+    let bytes = session.seal(&json).map_err(|err| err.to_string())?;
+    check_sealed(session, &bytes, &json)?;
+
+    require_unchanged(path, Some(expected))?;
+    replace_verified(path, Some(expected), &bytes).map_err(|err| match err {
+        VaultWriteError::NotRestored(err) => VaultWriteError::NotRestored(format!(
+            "{err}. The vault from before is kept at {}",
+            kept.display()
+        )),
+        other => other,
+    })?;
+    Ok(MigratedVault { bytes, kept })
+}
+
+/// Opens `sealed` with the key it was made with, without a key derivation, and compares what
+/// is inside with `json`. It must also be something the next unlock accepts.
+fn check_sealed(session: &V4Session, sealed: &[u8], json: &[u8]) -> Result<(), String> {
+    let same = session
+        .reopen(sealed)
+        .ok()
+        .and_then(|plain| serde_json::from_slice::<AppData>(&plain).ok())
+        .filter(|data| crate::data::normalize_app_data(data.clone()).is_some())
+        .and_then(|data| to_json(&data).ok())
+        .is_some_and(|reopened| reopened.as_slice() == json);
+    if same {
+        Ok(())
+    } else {
+        Err("The new vault did not match the wallets it was made from".to_owned())
+    }
+}
+
+/// The copies `migrate_to_v4` kept next to the vault, oldest first.
+pub fn pre_v4_copies(vault_path: &Path) -> Vec<PathBuf> {
+    let Some(entries) = vault_path.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return Vec::new();
     };
+    let mut copies: Vec<_> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(PRE_V4_PREFIX)
+                && name.ends_with(VAULT_SUFFIX)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    copies.sort();
+    copies
+}
 
-    write_atomically(current_path, backup_bytes)
-        .map_err(|err| format!("Could not replace {}: {err}", current_path.display()))?;
-
-    if load_raw(current_path)?.as_deref() != Some(backup_bytes) {
-        if let Some(original) = &current {
-            let _ = write_atomically(current_path, original);
-        }
-        return Err(format!(
-            "Restored vault verification failed at {}",
-            current_path.display()
-        ));
-    }
-
-    Ok(pre_restore_path)
+/// Writes `bytes`, the current vault, to `vault.<label>-<stamp>.cofferly` next to it and
+/// reads the copy back. Never replaces an existing file.
+fn keep_copy(vault_path: &Path, label: &str, stamp: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let path = vault_path.with_file_name(format!("vault.{label}-{stamp}{VAULT_SUFFIX}"));
+    persist_new(&path, bytes)
+        .and_then(|()| sync_parent_dir(&path))
+        .map_err(|err| {
+            format!(
+                "Could not keep a copy of the current vault at {}: {err}",
+                path.display()
+            )
+        })?;
+    read_back(&path, bytes)
+        .map_err(|err| format!("Could not verify the copy of the current vault: {err}"))?;
+    Ok(path)
 }
 
 pub fn load_raw(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -279,28 +397,31 @@ fn to_json(data: &AppData) -> Result<Zeroizing<Vec<u8>>, String> {
 }
 
 /// Encrypt and write `data`, returning the ciphertext so callers can cache it
-/// without a redundant disk read.
+/// without a redundant disk read. `expected` is as for [`replace_if_unchanged`].
 pub fn save_encrypted(
     path: &Path,
+    expected: Option<&[u8]>,
     data: &AppData,
     pin: &str,
     session: &mut Option<SessionCrypto>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, VaultWriteError> {
     let json = to_json(data)?;
     let encrypted = crate::crypto::encrypt(&json, pin, session)?;
 
-    write_atomically(path, &encrypted)?;
+    replace_if_unchanged(path, expected, &encrypted)?;
     Ok(encrypted)
 }
 
 /// Saves `data` in the open vault's own format. Without a session this creates a Coffer
-/// Story vault for `pin` and keeps its session.
+/// Story vault for `pin` and keeps its session. `expected` is as for
+/// [`replace_if_unchanged`].
 pub fn save_vault(
     path: &Path,
+    expected: Option<&[u8]>,
     data: &AppData,
     pin: &str,
     session: &mut Option<VaultSession>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, VaultWriteError> {
     let json = to_json(data)?;
     let encrypted = match session {
         Some(VaultSession::V4(session)) => session.seal(&json).map_err(|err| err.to_string())?,
@@ -312,92 +433,209 @@ pub fn save_vault(
             encrypted
         }
     };
-    write_atomically(path, &encrypted)?;
+    replace_if_unchanged(path, expected, &encrypted)?;
     Ok(encrypted)
 }
 
-/// Why a version 4 vault was not written. The file is as it was in both cases.
+/// Why a vault was not written.
 #[derive(Debug, PartialEq, Eq)]
-pub enum V4WriteError {
+pub enum VaultWriteError {
     /// The file is not the one this app read, so it was not replaced.
     Changed,
+    /// The file is as it was.
     Failed(String),
+    /// The write could not be verified, and neither could putting the original back.
+    NotRestored(String),
 }
 
-impl From<String> for V4WriteError {
+impl fmt::Display for VaultWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Changed => {
+                "the vault file changed on disk, so it was not replaced. Close and reopen Cofferly to load it"
+            }
+            Self::Failed(err) | Self::NotRestored(err) => err,
+        })
+    }
+}
+
+impl From<String> for VaultWriteError {
     fn from(err: String) -> Self {
         Self::Failed(err)
     }
 }
 
-/// Seals `data` with `session` and writes it, but only while the file at `path` still holds
-/// `expected` (`None`: there is no file). Returns the bytes written.
+/// Seals `data` with `session` and writes it. `expected` is as for [`replace_if_unchanged`].
+/// Returns the bytes written.
 pub fn write_v4_if_unchanged(
     path: &Path,
     expected: Option<&[u8]>,
     data: &AppData,
     session: &V4Session,
-) -> Result<Vec<u8>, V4WriteError> {
+) -> Result<Vec<u8>, VaultWriteError> {
     let sealed = session
         .seal(&to_json(data)?)
         .map_err(|err| err.to_string())?;
-    if load_raw(path)?.as_deref() != expected {
-        return Err(V4WriteError::Changed);
-    }
-    if expected.is_some() {
-        write_atomically(path, &sealed)?;
-    } else {
-        write_new_atomically(path, &sealed)?;
-    }
+    replace_if_unchanged(path, expected, &sealed)?;
     Ok(sealed)
 }
 
+fn require_unchanged(path: &Path, expected: Option<&[u8]>) -> Result<(), VaultWriteError> {
+    if load_raw(path)?.as_deref() == expected {
+        Ok(())
+    } else {
+        Err(VaultWriteError::Changed)
+    }
+}
+
+/// Writes `contents` atomically, but only while the file at `path` still holds `expected`
+/// (`None`: there is no file).
+fn replace_if_unchanged(
+    path: &Path,
+    expected: Option<&[u8]>,
+    contents: &[u8],
+) -> Result<(), VaultWriteError> {
+    require_unchanged(path, expected)?;
+    if expected.is_some() {
+        write_atomically(path, contents)?;
+    } else {
+        write_new_atomically(path, contents)?;
+    }
+    Ok(())
+}
+
+/// Replaces the file at `path`, syncs its folder and reads the file back. If either of the
+/// last two fails, `original` is written back.
+fn replace_verified(
+    path: &Path,
+    original: Option<&[u8]>,
+    contents: &[u8],
+) -> Result<(), VaultWriteError> {
+    persist_replacing(path, contents)
+        .map_err(|err| format!("Could not replace {}: {err}", path.display()))?;
+
+    let synced = match sync_parent_dir(path) {
+        // There is no older vault to protect, and the new one is in place.
+        Err(_) if original.is_none() => Ok(()),
+        synced => synced,
+    };
+    let Err(err) = synced.and_then(|()| read_back(path, contents)) else {
+        return Ok(());
+    };
+    let Some(original) = original else {
+        return Err(VaultWriteError::Failed(err));
+    };
+    match write_atomically(path, original).and_then(|()| read_back(path, original)) {
+        Ok(()) => Err(VaultWriteError::Failed(err)),
+        Err(restore_err) => Err(VaultWriteError::NotRestored(format!(
+            "{err}. The original could not be put back: {restore_err}"
+        ))),
+    }
+}
+
+/// Places in a file write where tests make it fail, change the file or stop the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteStep {
+    TempWrite,
+    TempSync,
+    Rename,
+    DirSync,
+    ReadBack,
+}
+
+#[cfg(test)]
+type StepHook = Box<dyn FnMut(WriteStep, &Path) -> Result<(), String>>;
+
 #[cfg(test)]
 thread_local! {
-    /// Makes the next vault write on this thread fail after its temp file is complete, in
-    /// place of the rename.
-    pub(crate) static FAIL_NEXT_RENAME: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+    /// Called on this thread just before each step of writing the file at the given path. An
+    /// error takes the place of that step.
+    pub(crate) static STEP_HOOK: std::cell::RefCell<Option<StepHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before(step: WriteStep, path: &Path) -> Result<(), String> {
+    STEP_HOOK.with_borrow_mut(|hook| hook.as_mut().map_or(Ok(()), |hook| hook(step, path)))
+}
+
+#[cfg(not(test))]
+fn before(_step: WriteStep, _path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 fn write_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("Could not find parent folder for {}", path.display()))?;
-    synced_temp_file(parent, contents)?
-        .persist(path)
-        .map_err(|err| err.error.to_string())?;
+    persist_replacing(path, contents)?;
+    // The file is already replaced, so an error here must not read as "not saved".
+    let _ = sync_parent_dir(path);
     Ok(())
 }
 
 /// Create a new file atomically without replacing a file another process may
 /// have created after our existence check.
 fn write_new_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("Could not find parent folder for {}", path.display()))?;
-    synced_temp_file(parent, contents)?
+    persist_new(path, contents)?;
+    let _ = sync_parent_dir(path);
+    Ok(())
+}
+
+fn persist_replacing(path: &Path, contents: &[u8]) -> Result<(), String> {
+    synced_temp_file(path, contents)?
+        .persist(path)
+        .map_err(|err| err.error.to_string())?;
+    Ok(())
+}
+
+fn persist_new(path: &Path, contents: &[u8]) -> Result<(), String> {
+    synced_temp_file(path, contents)?
         .persist_noclobber(path)
         .map_err(|err| err.error.to_string())?;
     Ok(())
 }
 
-/// A complete, synced file next to its destination. Only the rename is left to do.
-fn synced_temp_file(parent: &Path, contents: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+/// A complete, synced file next to `path`. Only the rename is left to do.
+fn synced_temp_file(path: &Path, contents: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Could not find parent folder for {}", path.display()))?;
     fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     let mut temp_file = tempfile::NamedTempFile::new_in(parent).map_err(|err| err.to_string())?;
+    before(WriteStep::TempWrite, path)?;
     temp_file
         .write_all(contents)
         .map_err(|err| err.to_string())?;
+    before(WriteStep::TempSync, path)?;
     temp_file
         .as_file_mut()
         .sync_all()
         .map_err(|err| err.to_string())?;
-    #[cfg(test)]
-    if FAIL_NEXT_RENAME.replace(false) {
-        return Err("injected rename failure".to_owned());
-    }
+    before(WriteStep::Rename, path)?;
     Ok(temp_file)
+}
+
+/// Makes a rename in the folder of `path` survive a power cut. On Windows the file system
+/// journals renames and a folder cannot be synced this way, so there is nothing to do.
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    before(WriteStep::DirSync, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        match File::open(parent).and_then(|dir| dir.sync_all()) {
+            Ok(()) => {}
+            // Some file systems have no such operation.
+            Err(err) if matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {}
+            Err(err) => return Err(format!("Could not sync {}: {err}", parent.display())),
+        }
+    }
+    Ok(())
+}
+
+fn read_back(path: &Path, expected: &[u8]) -> Result<(), String> {
+    before(WriteStep::ReadBack, path)?;
+    if load_raw(path)?.as_deref() == Some(expected) {
+        Ok(())
+    } else {
+        Err(format!("Verification failed at {}", path.display()))
+    }
 }
 
 /// Reserves a fresh, unpredictably-named temp file for family data (ledger
@@ -607,7 +845,10 @@ mod tests {
         assert_eq!(bytes, vault);
 
         let current_path = dir.path().join(DATA_FILE_NAME);
-        assert_eq!(restore_vault(&current_path, &bytes, "test").unwrap(), None);
+        assert_eq!(
+            restore_vault(&current_path, None, &bytes, "test").unwrap(),
+            None
+        );
         let restored = load_raw(&current_path).unwrap().unwrap();
         let (plain, _) = V4Session::open_with_recovery_code(&restored, TEST_RECOVERY).unwrap();
         assert!(serde_json::from_slice::<AppData>(&plain).is_ok());
@@ -641,7 +882,7 @@ mod tests {
         let backup = story_fixture("backup-story", "Backup child");
         fs::write(&current_path, &current).unwrap();
 
-        let kept = restore_vault(&current_path, &backup, "20260903-101500")
+        let kept = restore_vault(&current_path, Some(&current), &backup, "20260903-101500")
             .unwrap()
             .unwrap();
 
@@ -661,7 +902,7 @@ mod tests {
         let backup = story_fixture("backup-story", "Backup child");
 
         assert_eq!(
-            restore_vault(&current_path, &backup, "stamp").unwrap(),
+            restore_vault(&current_path, None, &backup, "stamp").unwrap(),
             None
         );
         assert_eq!(fs::read(&current_path).unwrap(), backup);
@@ -675,14 +916,14 @@ mod tests {
         fs::write(&current_path, &current).unwrap();
 
         // Not a vault: rejected before anything is written.
-        assert!(restore_vault(&current_path, b"not a vault", "a").is_err());
+        assert!(restore_vault(&current_path, Some(&current), b"not a vault", "a").is_err());
         assert_eq!(fs::read(&current_path).unwrap(), current);
 
         // The pre-restore copy cannot be created (name already taken): no replace.
         let taken = dir.path().join("vault.pre-restore-b.cofferly");
         fs::write(&taken, b"occupied").unwrap();
         let backup = story_fixture("backup-story", "Backup child");
-        assert!(restore_vault(&current_path, &backup, "b").is_err());
+        assert!(restore_vault(&current_path, Some(&current), &backup, "b").is_err());
         assert_eq!(fs::read(&current_path).unwrap(), current);
         assert_eq!(fs::read(&taken).unwrap(), b"occupied");
     }
@@ -775,11 +1016,11 @@ mod tests {
         let pin = "1234";
         let mut session = None;
 
-        save_encrypted(&path, &data, pin, &mut session).unwrap();
+        save_encrypted(&path, None, &data, pin, &mut session).unwrap();
         let first_raw = load_raw(&path).unwrap().unwrap();
 
         data.wallets[0].child_name = "Encrypted Child".to_owned();
-        save_encrypted(&path, &data, pin, &mut session).unwrap();
+        save_encrypted(&path, Some(&first_raw), &data, pin, &mut session).unwrap();
         let second_raw = load_raw(&path).unwrap().unwrap();
         let (decrypted, _) = crate::crypto::decrypt(&second_raw, pin).unwrap();
         let loaded = serde_json::from_slice::<AppData>(&decrypted).unwrap();
@@ -836,9 +1077,9 @@ mod tests {
         let data = default_app_data();
         let mut session = None;
 
-        let error = save_encrypted(&path, &data, "1234", &mut session).unwrap_err();
+        let error = save_encrypted(&path, None, &data, "1234", &mut session).unwrap_err();
 
-        assert!(!error.is_empty());
+        assert!(matches!(error, VaultWriteError::Failed(_)));
         assert!(!path.exists());
     }
 
@@ -852,7 +1093,7 @@ mod tests {
         let data = default_app_data();
         let pin = "1234";
         let mut session = None;
-        save_encrypted(&path, &data, pin, &mut session).unwrap();
+        save_encrypted(&path, None, &data, pin, &mut session).unwrap();
         let original = fs::read(&path).unwrap();
 
         let parent = path.parent().unwrap();
@@ -862,10 +1103,11 @@ mod tests {
         fs::set_permissions(parent, readonly).unwrap();
         let mut mutated = data;
         mutated.wallets[0].child_name = "Unsaved wallet".to_owned();
-        let error = save_encrypted(&path, &mutated, pin, &mut session).unwrap_err();
+        let error =
+            save_encrypted(&path, Some(&original), &mutated, pin, &mut session).unwrap_err();
         fs::set_permissions(parent, original_permissions).unwrap();
 
-        assert!(!error.is_empty());
+        assert!(matches!(error, VaultWriteError::Failed(_)));
         assert_eq!(fs::read(&path).unwrap(), original);
         let (plaintext, _) = crate::crypto::decrypt(&original, pin).unwrap();
         let loaded = serde_json::from_slice::<AppData>(&plaintext).unwrap();
@@ -915,5 +1157,305 @@ mod tests {
         let error = decrypt_app_data(&encrypted, "1234").unwrap_err();
 
         assert_eq!(error, DecryptAppDataError::Invalid);
+    }
+
+    use crate::envelope_v4::tests::{TEST_KDF, TEST_RECOVERY, TEST_ROTUNDA};
+    use crate::recovery_code::RecoveryCode;
+    use std::time::{Duration, Instant};
+
+    const STAMP: &str = "20261222-101500";
+
+    fn new_v4_session() -> V4Session {
+        let code = RecoveryCode::parse(TEST_RECOVERY).unwrap();
+        V4Session::create(TEST_ROTUNDA, &code, TEST_KDF).unwrap()
+    }
+
+    /// A folder holding only a Coffer Story vault, and that vault's bytes.
+    fn story_vault_dir() -> (tempfile::TempDir, PathBuf, Vec<u8>) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(DATA_FILE_NAME);
+        let old = story_fixture("old-story", "Child A");
+        fs::write(&path, &old).unwrap();
+        (dir, path, old)
+    }
+
+    fn temp_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
+            .count()
+    }
+
+    #[test]
+    fn mg_02_mg_07_migration_keeps_the_old_bytes_and_writes_a_vault_with_its_own_key() {
+        let (dir, path, old) = story_vault_dir();
+        let (data, old_session) = decrypt_app_data(&old, "old-story").unwrap();
+
+        let migrated = migrate_to_v4(&path, &old, &data, &new_v4_session(), STAMP).unwrap();
+
+        let kept = dir.path().join("vault.pre-v4-20261222-101500.cofferly");
+        assert_eq!(migrated.kept, kept);
+        assert_eq!(fs::read(&kept).unwrap(), old);
+        assert!(decrypt_app_data(&fs::read(&kept).unwrap(), "old-story").is_ok());
+        assert_eq!(pre_v4_copies(&path), [kept]);
+        let new = fs::read(&path).unwrap();
+        assert_eq!(new, migrated.bytes);
+        assert_eq!(new[0], crate::crypto::VAULT_V4_VERSION);
+        let (by_layout, _) = open_v4(&new, SlotKind::Rotunda, TEST_ROTUNDA).unwrap();
+        assert_eq!(by_layout.wallets[0].child_name, "Child A");
+        let code = RecoveryCode::parse(TEST_RECOVERY).unwrap().canonical();
+        assert!(open_v4(&new, SlotKind::RecoveryCode, &code).is_ok());
+        assert_eq!(temp_files(dir.path()), 0);
+
+        // MG-07: the old data key does not open the new contents.
+        assert!(!old_session.opens_v4_payload(&new));
+        let (_, new_session) = open_v4(&new, SlotKind::Rotunda, TEST_ROTUNDA).unwrap();
+        assert!(new_session.reopen(&new).is_ok());
+    }
+
+    /// What an injected fault does at its step.
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        Fail,
+        /// The file at the step's path holds something else from then on.
+        Corrupt,
+    }
+
+    /// Arms one fault, for the pre-upgrade copy or for the vault itself.
+    fn inject(fault: Fault, at: WriteStep, on_copy: bool) -> std::rc::Rc<std::cell::Cell<bool>> {
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = fired.clone();
+        STEP_HOOK.set(Some(Box::new(move |step, path| {
+            let is_copy = path.to_string_lossy().contains("pre-v4");
+            if seen.get() || step != at || is_copy != on_copy {
+                return Ok(());
+            }
+            seen.set(true);
+            match fault {
+                Fault::Fail => Err("injected failure".to_owned()),
+                Fault::Corrupt => fs::write(path, b"damaged").map_err(|err| err.to_string()),
+            }
+        })));
+        fired
+    }
+
+    #[test]
+    fn mg_03_a_failure_at_any_step_leaves_the_vault_byte_identical() {
+        use WriteStep::{DirSync, ReadBack, Rename, TempSync, TempWrite};
+        let session = new_v4_session();
+        let mut cases = Vec::new();
+        for on_copy in [true, false] {
+            for step in [TempWrite, TempSync, Rename, DirSync, ReadBack] {
+                cases.push((Fault::Fail, step, on_copy));
+            }
+            cases.push((Fault::Corrupt, ReadBack, on_copy));
+        }
+        let (dir, path, old) = story_vault_dir();
+        let (data, _) = decrypt_app_data(&old, "old-story").unwrap();
+        for (index, (fault, step, on_copy)) in cases.into_iter().enumerate() {
+            let target = if on_copy { "copy" } else { "vault" };
+            let fired = inject(fault, step, on_copy);
+            let outcome = migrate_to_v4(&path, &old, &data, &session, &format!("fault-{index}"));
+            STEP_HOOK.set(None);
+
+            let error = outcome.err().expect("the fault is reported");
+            println!("MG-03 {fault:?} at {step:?} of the {target}: {error:?}");
+            assert!(fired.get(), "{fault:?} {step:?} {target} was not reached");
+            assert!(matches!(error, VaultWriteError::Failed(_)));
+            assert_eq!(fs::read(&path).unwrap(), old, "{fault:?} {step:?} {target}");
+            assert_eq!(temp_files(dir.path()), 0);
+        }
+        // The same vault still migrates once nothing fails.
+        assert!(migrate_to_v4(&path, &old, &data, &session, "clean").is_ok());
+    }
+
+    #[test]
+    fn a_vault_that_cannot_be_put_back_is_reported_with_the_name_of_the_copy() {
+        let (_dir, path, old) = story_vault_dir();
+        let (data, _) = decrypt_app_data(&old, "old-story").unwrap();
+        STEP_HOOK.set(Some(Box::new(|step, path| {
+            if step == WriteStep::ReadBack && path.ends_with(DATA_FILE_NAME) {
+                return Err("injected failure".to_owned());
+            }
+            Ok(())
+        })));
+        let outcome = migrate_to_v4(&path, &old, &data, &new_v4_session(), STAMP);
+        STEP_HOOK.set(None);
+        let Err(VaultWriteError::NotRestored(message)) = outcome else {
+            panic!("expected NotRestored");
+        };
+        assert!(message.contains("vault.pre-v4-20261222-101500.cofferly"));
+    }
+
+    #[test]
+    fn cc_07_every_vault_write_refuses_a_file_it_did_not_read() {
+        let (dir, path, old) = story_vault_dir();
+        let (data, session) = decrypt_app_data(&old, "old-story").unwrap();
+        let newer = story_fixture("old-story", "From a sync tool");
+        fs::write(&path, &newer).unwrap();
+
+        let mut story = Some(VaultSession::Story(session));
+        let expected = Some(old.as_slice());
+        let v4 = new_v4_session();
+        let outcomes = [
+            save_vault(&path, expected, &data, "", &mut story).err(),
+            write_v4_if_unchanged(&path, expected, &data, &v4).err(),
+            migrate_to_v4(&path, &old, &data, &v4, STAMP).err(),
+            restore_vault(&path, expected, &old, STAMP).err(),
+        ];
+        for outcome in outcomes {
+            assert_eq!(outcome, Some(VaultWriteError::Changed));
+        }
+        assert_eq!(fs::read(&path).unwrap(), newer);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no copies");
+    }
+
+    #[test]
+    fn cc_07_a_change_while_the_copy_is_made_is_noticed_too() {
+        let (_dir, path, old) = story_vault_dir();
+        let (data, _) = decrypt_app_data(&old, "old-story").unwrap();
+        let vault = path.clone();
+        STEP_HOOK.set(Some(Box::new(move |step, path| {
+            if step == WriteStep::ReadBack && path != vault {
+                fs::write(&vault, b"newer").unwrap();
+            }
+            Ok(())
+        })));
+        let outcome = migrate_to_v4(&path, &old, &data, &new_v4_session(), STAMP);
+        STEP_HOOK.set(None);
+        assert_eq!(outcome.err(), Some(VaultWriteError::Changed));
+        assert_eq!(fs::read(&path).unwrap(), b"newer");
+    }
+
+    #[test]
+    fn cc_06_the_lock_has_one_holder_and_ends_with_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(APP_NAME).join(DATA_FILE_NAME);
+        let first = lock_vault(&path).unwrap();
+        assert!(matches!(first, VaultLock::Held(Some(_))));
+        assert!(matches!(
+            lock_vault(&path).unwrap(),
+            VaultLock::HeldElsewhere
+        ));
+        drop(first);
+        assert!(matches!(lock_vault(&path).unwrap(), VaultLock::Held(_)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_is_an_error() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("vault.cofferly.lock")).unwrap();
+        assert!(lock_vault(&dir.path().join(DATA_FILE_NAME)).is_err());
+    }
+
+    #[test]
+    fn the_sweep_removes_only_temp_files() {
+        let (dir, path, old) = story_vault_dir();
+        fs::write(dir.path().join(".tmpAb12Cd"), b"partial").unwrap();
+        fs::write(dir.path().join("notes.tmp"), b"keep").unwrap();
+        fs::create_dir(dir.path().join(".tmpdir")).unwrap();
+        sweep_orphaned_temp_files(&path);
+        assert!(!dir.path().join(".tmpAb12Cd").exists());
+        assert!(dir.path().join("notes.tmp").exists());
+        assert!(dir.path().join(".tmpdir").is_dir());
+        assert_eq!(fs::read(&path).unwrap(), old);
+    }
+
+    const KILL_DIR: &str = "COFFERLY_TEST_KILL_DIR";
+    const KILL_AT: &str = "COFFERLY_TEST_KILL_AT";
+    /// (name, on the copy, step). The process stops just before the step.
+    const KILL_POINTS: [(&str, bool, WriteStep); 6] = [
+        ("copy-write", true, WriteStep::TempWrite),
+        ("copy-rename", true, WriteStep::Rename),
+        ("vault-write", false, WriteStep::TempWrite),
+        ("vault-rename", false, WriteStep::Rename),
+        ("vault-dir-sync", false, WriteStep::DirSync),
+        ("vault-read-back", false, WriteStep::ReadBack),
+    ];
+
+    /// The process that `mg_06_...` kills. Does nothing in a normal test run.
+    #[test]
+    fn mg_06_child_migrates_and_waits_to_be_killed() {
+        let (Some(dir), Ok(kill_at)) = (std::env::var_os(KILL_DIR), std::env::var(KILL_AT)) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let path = dir.join(DATA_FILE_NAME);
+        let (_, on_copy, at) = KILL_POINTS
+            .into_iter()
+            .find(|(name, ..)| *name == kill_at)
+            .unwrap();
+        let reached = dir.join("reached");
+        STEP_HOOK.set(Some(Box::new(move |step, path| {
+            let is_copy = path.to_string_lossy().contains("pre-v4");
+            if step == at && is_copy == on_copy {
+                fs::write(&reached, b"").unwrap();
+                // Killed here. The limit only matters if the parent is gone.
+                std::thread::sleep(Duration::from_secs(120));
+                std::process::abort();
+            }
+            Ok(())
+        })));
+        let old = fs::read(&path).unwrap();
+        let (data, _) = decrypt_app_data(&old, "old-story").unwrap();
+        let _ = migrate_to_v4(&path, &old, &data, &new_v4_session(), STAMP);
+        unreachable!("the kill point was not reached");
+    }
+
+    #[test]
+    fn mg_06_killing_the_process_leaves_a_complete_old_or_new_vault() {
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let children = KILL_POINTS.map(|(name, on_copy, step)| {
+            let (dir, path, old) = story_vault_dir();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "io::tests::mg_06_child_migrates_and_waits_to_be_killed",
+                ])
+                .env(KILL_DIR, dir.path())
+                .env(KILL_AT, name)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            (name, on_copy, step, dir, path, old, KillOnDrop(child))
+        });
+        for (name, on_copy, step, dir, path, old, mut child) in children {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !dir.path().join("reached").exists() {
+                assert!(Instant::now() < deadline, "{name} was not reached");
+                assert!(child.0.try_wait().unwrap().is_none(), "{name} ended early");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(child);
+
+            let after = fs::read(&path).unwrap();
+            let orphans = temp_files(dir.path());
+            let replaced = !on_copy && matches!(step, WriteStep::DirSync | WriteStep::ReadBack);
+            println!("MG-06 killed at {name}: new vault={replaced}, temp files={orphans}");
+            if replaced {
+                assert!(open_v4(&after, SlotKind::Rotunda, TEST_ROTUNDA).is_ok());
+                assert_eq!(fs::read(&pre_v4_copies(&path)[0]).unwrap(), old);
+                assert_eq!(orphans, 0);
+            } else {
+                assert_eq!(after, old);
+                assert_eq!(orphans, 1);
+            }
+
+            // The next start gets the dead process's lock and sweeps.
+            assert!(matches!(lock_vault(&path).unwrap(), VaultLock::Held(_)));
+            sweep_orphaned_temp_files(&path);
+            assert_eq!(temp_files(dir.path()), 0, "{name}");
+            assert_eq!(fs::read(&path).unwrap(), after);
+        }
     }
 }

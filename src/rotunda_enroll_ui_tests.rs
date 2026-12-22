@@ -2,7 +2,7 @@
 //! them. Test names start with the id of the behaviour they cover.
 use super::*;
 use crate::envelope_v4::tests::{recovery_slot_of, rotunda_slot_of, HEADER_LEN};
-use crate::io::{V4WriteError, FAIL_NEXT_RENAME};
+use crate::io::{VaultWriteError, WriteStep, STEP_HOOK};
 use crate::kdf::{Calibration, KDF_FLOOR};
 use crate::rotunda_enroll::EnrollmentWrite;
 use egui::ViewportCommand;
@@ -13,7 +13,7 @@ const NEW_ROTUNDA: &str = "coffer-rotunda-v1:4:00=key;07=sun;12=hat;21=cat";
 const RETRY_HINT: &str = "The vault file was not changed. Confirm again to retry.";
 
 impl Journey {
-    /// An empty data dir with the experimental flag on. The cost is preset to the lowest one,
+    /// An empty data dir. The cost is preset to the lowest one,
     /// so that only the test about measuring it waits for that.
     fn first_run(name: &str) -> Self {
         let mut j = Self::first_run_unmeasured(name);
@@ -27,7 +27,7 @@ impl Journey {
     fn first_run_unmeasured(name: &str) -> Self {
         println!("journey {name}");
         let dir = TempDir::new().unwrap();
-        let data_dir = ScopedDataDir::set_with_experimental_rotunda(dir.path());
+        let data_dir = ScopedDataDir::set(dir.path());
         let mut h = harness();
         h.set_size(egui::vec2(1080.0, 900.0));
         h.run_steps(3);
@@ -425,6 +425,17 @@ fn en_08_a_failed_first_write_leaves_no_vault_and_can_be_repeated() {
     assert!(io::open_v4(&j.vault().unwrap(), SlotKind::Rotunda, &canonical).is_ok());
 }
 
+/// The next vault write on this thread stops with its temp file complete.
+fn fail_next_rename() {
+    let mut armed = true;
+    STEP_HOOK.set(Some(Box::new(move |step, _| {
+        if step == WriteStep::Rename && std::mem::take(&mut armed) {
+            return Err("injected rename failure".to_owned());
+        }
+        Ok(())
+    })));
+}
+
 fn create_write() -> EnrollmentWrite {
     EnrollmentWrite::Create {
         layout: zeroize::Zeroizing::new(TEST_ROTUNDA.to_owned()),
@@ -437,9 +448,9 @@ fn create_write() -> EnrollmentWrite {
 fn en_08_a_failed_rename_leaves_an_empty_folder() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(DATA_FILE_NAME);
-    FAIL_NEXT_RENAME.set(true);
+    fail_next_rename();
     let outcome = create_write().run(&path, None, &default_app_data());
-    assert!(matches!(outcome, Err(V4WriteError::Failed(_))));
+    assert!(matches!(outcome, Err(VaultWriteError::Failed(_))));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
@@ -536,9 +547,9 @@ fn rewrap_fixture() -> (TempDir, PathBuf, EnrollmentWrite) {
 #[test]
 fn rc_03_a_failed_rename_leaves_the_file_and_both_old_keys_working() {
     let (dir, path, write) = rewrap_fixture();
-    FAIL_NEXT_RENAME.set(true);
+    fail_next_rename();
     let outcome = write.run(&path, Some(fixture_vault()), &default_app_data());
-    assert!(matches!(outcome, Err(V4WriteError::Failed(_))));
+    assert!(matches!(outcome, Err(VaultWriteError::Failed(_))));
     let after = std::fs::read(&path).unwrap();
     assert_eq!(after, fixture_vault());
     assert!(io::open_v4(&after, SlotKind::Rotunda, TEST_ROTUNDA).is_ok());
@@ -585,11 +596,11 @@ fn rc_04_a_vault_changed_on_disk_is_not_replaced() {
 fn rc_04_a_vault_that_appeared_or_vanished_counts_as_changed() {
     let (_dir, path, write) = rewrap_fixture();
     let outcome = create_write().run(&path, None, &default_app_data());
-    assert!(matches!(outcome, Err(V4WriteError::Changed)));
+    assert!(matches!(outcome, Err(VaultWriteError::Changed)));
     assert_eq!(std::fs::read(&path).unwrap(), fixture_vault());
 
     std::fs::remove_file(&path).unwrap();
     let outcome = write.run(&path, Some(fixture_vault()), &default_app_data());
-    assert!(matches!(outcome, Err(V4WriteError::Changed)));
+    assert!(matches!(outcome, Err(VaultWriteError::Changed)));
     assert!(!path.exists());
 }

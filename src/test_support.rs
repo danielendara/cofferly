@@ -14,38 +14,20 @@ pub(crate) fn data_dir_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// Points `COFFERLY_DATA_DIR` at a temp dir for the life of the guard and
 /// restores the previous value on drop, so this test cannot leak state to
-/// others even if an assertion panics. `COFFERLY_EXPERIMENTAL_ROTUNDA` is set or
-/// cleared the same way, so the caller's environment never decides what a first run does.
+/// others even if an assertion panics.
 ///
 /// Construction holds `COFFERLY_DATA_DIR_LOCK` for the guard lifetime.
 pub(crate) struct ScopedDataDir {
-    previous: [(&'static str, Option<std::ffi::OsString>); 2],
+    previous: Option<std::ffi::OsString>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl ScopedDataDir {
     pub(crate) fn set(path: &std::path::Path) -> Self {
-        Self::with_rotunda(path, false)
-    }
-
-    /// As `set`, and a first run sets up a Rotunda vault.
-    pub(crate) fn set_with_experimental_rotunda(path: &std::path::Path) -> Self {
-        Self::with_rotunda(path, true)
-    }
-
-    fn with_rotunda(path: &std::path::Path, rotunda: bool) -> Self {
         let lock = data_dir_lock();
-        let previous = ["COFFERLY_DATA_DIR", "COFFERLY_EXPERIMENTAL_ROTUNDA"]
-            .map(|name| (name, std::env::var_os(name)));
-        // SAFETY: the mutex serializes every reader/writer of these env vars.
-        unsafe {
-            std::env::set_var("COFFERLY_DATA_DIR", path);
-            if rotunda {
-                std::env::set_var("COFFERLY_EXPERIMENTAL_ROTUNDA", "1");
-            } else {
-                std::env::remove_var("COFFERLY_EXPERIMENTAL_ROTUNDA");
-            }
-        }
+        let previous = std::env::var_os("COFFERLY_DATA_DIR");
+        // SAFETY: the mutex serializes every reader/writer of this env var.
+        unsafe { std::env::set_var("COFFERLY_DATA_DIR", path) };
         Self {
             previous,
             _lock: lock,
@@ -57,11 +39,9 @@ impl Drop for ScopedDataDir {
     fn drop(&mut self) {
         // SAFETY: see `set` above.
         unsafe {
-            for (name, previous) in &self.previous {
-                match previous {
-                    Some(previous) => std::env::set_var(name, previous),
-                    None => std::env::remove_var(name),
-                }
+            match &self.previous {
+                Some(previous) => std::env::set_var("COFFERLY_DATA_DIR", previous),
+                None => std::env::remove_var("COFFERLY_DATA_DIR"),
             }
         }
     }

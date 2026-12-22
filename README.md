@@ -2,7 +2,7 @@
 
 Cofferly is a small Windows-friendly Rust desktop app for tracking money held for kids.
 
-Parent Coffer Story unlock:
+Parent Coffer Story unlock (older vaults):
 
 ![Cofferly Coffer Story unlock screen](docs/screenshots/cofferly-story-unlock.png)
 
@@ -23,7 +23,7 @@ Cofferly starts with two neutral child wallets. Each wallet keeps a local ledger
 - Date
 - Automatic running balance
 - A second confirm before money-out that would drop the balance below $0
-- Coffer Story parent unlock
+- Parent unlock with a Coffer Rotunda layout, or a Coffer Story for older vaults
 - Printable ledgers
 - Custom child wallet names
 - Local encrypted data file
@@ -51,20 +51,33 @@ cargo build --release
 # → dist\Cofferly-0.4.0-windows-x64.zip
 ```
 
-## Coffer Story
+## Unlocking parent mode
 
-Cofferly opens to a Coffer Story screen so kids cannot add, remove, rename, or print entries without a parent unlocking the app first.
+Cofferly opens to a lock screen so kids cannot add, remove, rename, or print entries without a parent unlocking the app first. New vaults use the Coffer Rotunda. Vaults made with a Coffer Story keep working, and upgrading them is your choice.
 
-Cofferly generates a sequence of six distinct objects from a stable set of 30. **Write the sequence down** (or use a [recovery card](docs/recovery-card.md)) and store it **away from the computer**, then confirm it by choosing the objects in order from the shuffled grid. Cofferly deliberately generates the story rather than allowing a human-chosen sequence.
+### Coffer Rotunda
 
-> **There is no local bypass.** If both the story and your recovery copy are lost, the encrypted ledger **cannot be recovered**. Treat the story like a house key you cannot re-cut.
+On a first run Cofferly shows you a layout: four objects, each standing on its own pedestal. Remember which object goes where; the order does not matter. Cofferly never prints or exports the layout.
 
-The story is also the input used to encrypt the local data file. Six ordered, distinct objects from 30 provide 427,518,000 possible sequences (about 28.7 bits). This is a substantial improvement over a four-digit PIN, but it does not protect against someone watching the objects as they are entered.
+You also get a printed **Recovery Code**. It opens the vault if you forget the layout, and Cofferly then has you learn a new one. Print it or fill in a [recovery card](docs/recovery-card.md), and store it **away from the computer**. Nothing is saved until you have entered the layout from memory and typed the code back.
 
-### Upgrading from a parent PIN
+> **There is no local bypass.** If both the layout and the Recovery Code are lost, the encrypted ledger **cannot be recovered**.
 
-Existing installations with a four-digit PIN show a clearly labeled **Legacy PIN** screen. After a successful PIN unlock, Cofferly enrolls a new Coffer Story (generate → write it down → confirm). The old PIN no longer works once migration finishes.
+### Coffer Story
 
+Older vaults open with six distinct objects chosen in order from a shuffled grid of 30. Keep the written copy or [recovery card](docs/recovery-card.md) **away from the computer**. If both the story and that copy are lost, the encrypted ledger **cannot be recovered**.
+
+The story is also the input used to encrypt the local data file. Six ordered, distinct objects from 30 provide 427,518,000 possible sequences (about 28.7 bits). This does not protect against someone watching the objects as they are entered.
+
+### Upgrading to the Coffer Rotunda
+
+After a Coffer Story unlock, Cofferly offers the upgrade on a card you can dismiss with **Not now**. It stays available as **Settings → Coffer Story → Upgrade…**. A vault that still uses a parent PIN shows the **Legacy PIN** screen, and a successful PIN unlock leads to the same upgrade; **Cancel migration** goes back to the PIN screen.
+
+- The vault file does not change until you have confirmed both the layout and the Recovery Code. Cancelling before that leaves it exactly as it was.
+- Cofferly first keeps a verified copy of the old vault next to it, as `vault.pre-v4-<YYYYMMDD-HHMMSS>.cofferly`. If anything goes wrong while the new vault is written, the original is put back.
+- The copy still opens with the old Coffer Story or PIN. After you have unlocked the upgraded vault with your layout, **Settings → Coffer Rotunda** offers to remove it. Cofferly never removes it by itself.
+- Backups made before the upgrade keep the key they were made with. Make a fresh backup afterwards.
+- Cofferly 0.4.0 and older cannot open an upgraded vault.
 
 ## Child Wallets
 
@@ -98,12 +111,12 @@ Cofferly writes these files in your OS temp folder and opens them. Previous Coff
 
 ## Back up and move to a new PC
 
-All wallets live in one encrypted `vault.cofferly` file, so a lost or reimaged disk loses them even if you still have your Coffer Story. Keep a backup somewhere else, like a USB stick or another drive.
+All wallets live in one encrypted `vault.cofferly` file, so a lost or reimaged disk loses them even if you still have your key. Keep a backup somewhere else, like a USB stick or another drive.
 
 - **Back up:** in parent mode, open **Settings → Backup → Back up vault…** and pick a folder. Cofferly saves a byte-for-byte encrypted copy named `Cofferly-backup-YYYY-MM-DD.cofferly`, reads it back to verify it, and shows **Last backup** in Settings. It never replaces an existing file without asking.
-- **Restore or move:** on the new PC, choose **Restore from backup…**. It's on the first-run screen, or in **Settings → Backup** once parent mode is unlocked. Pick the `.cofferly` file and enter the Coffer Story that was in use when the backup was made. Cofferly shows the wallets in the backup and asks you to confirm before replacing anything. The vault that was on this PC is kept next to it as `vault.pre-restore-<timestamp>.cofferly`.
+- **Restore or move:** on the new PC, choose **Restore from backup…**. It's on the first-run screen, or in **Settings → Backup** once parent mode is unlocked. Pick the `.cofferly` file and unlock it with the key that was in use when the backup was made: its Rotunda layout or Recovery Code, or its Coffer Story. Cofferly shows the wallets in the backup and asks you to confirm before replacing anything. The vault that was on this PC is kept next to it as `vault.pre-restore-<timestamp>.cofferly`.
 
-A backup is as private as the vault: without its Coffer Story it can't be opened. If you later change your Coffer Story, make a fresh backup.
+A backup is as private as the vault: without its key it can't be opened. If you later change your key or upgrade to the Coffer Rotunda, make a fresh backup.
 
 ## Windows Installer
 
@@ -139,9 +152,11 @@ The binary is `target/release/Cofferly` (or `Cofferly.exe` on Windows). There is
 
 The app stores data locally as `vault.cofferly` in your operating system's Cofferly app data folder.
 
-Data files are encrypted at rest using the Coffer Story (Argon2id key derivation + XChaCha20-Poly1305 authenticated encryption). This protects against casual tampering with the ledger file.
+Data files are encrypted at rest with a key that your Rotunda layout, Recovery Code or Coffer Story unlocks (Argon2id key derivation + XChaCha20-Poly1305 authenticated encryption). This protects against casual tampering with the ledger file.
 
-Cofferly reads only its current encrypted data format. The custom filename accurately identifies an encrypted Cofferly vault; security does not depend on hiding the filename or format.
+Only one running copy of Cofferly can change the vault. A second one says that Cofferly is already open and stays locked; `vault.cofferly.lock` next to the vault is how they tell. If another program, such as a sync tool, changes the vault while Cofferly has it open, Cofferly refuses to save over it and asks you to reopen the app.
+
+Cofferly reads only its own encrypted data formats. The custom filename accurately identifies an encrypted Cofferly vault; security does not depend on hiding the filename or format.
 
 ### Upgrading from `data.json`
 
