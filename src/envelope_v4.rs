@@ -28,9 +28,9 @@ use std::ops::RangeInclusive;
 use zeroize::Zeroizing;
 
 use crate::crypto::{
-    derive_key, random_bytes, KdfParams, KEY_LEN, NONCE_LEN, SALT_LEN, VAULT_V4_VERSION,
-    WRAPPED_KEY_LEN,
+    random_bytes, KEY_LEN, NONCE_LEN, SALT_LEN, VAULT_V4_VERSION, WRAPPED_KEY_LEN,
 };
+use crate::kdf::{self, KdfError, KdfParams};
 use crate::recovery_code::{self, RecoveryCode};
 
 const MAGIC: [u8; 8] = *b"COFFERLY";
@@ -47,11 +47,6 @@ const KDF_ARGON2ID_V13: u8 = 1;
 const ROTUNDA_PREFIX: &str = "coffer-rotunda-v1:";
 /// Accepted number of Rotunda placements, stored as the Rotunda slot's `cred_param`.
 const ROTUNDA_K: RangeInclusive<u8> = 4..=7;
-
-/// Accepted Argon2id parameters, from the floor to the ceiling.
-const KDF_M_KIB: RangeInclusive<u32> = 64 * 1024..=1024 * 1024;
-const KDF_T_COST: RangeInclusive<u32> = 3..=10;
-const KDF_P_COST: RangeInclusive<u32> = 1..=4;
 
 const SLOT_AAD_PREFIX: &[u8] = b"cofferly/v4/slot\x00";
 const PAYLOAD_AAD_PREFIX: &[u8] = b"cofferly/v4/payload\x00";
@@ -114,14 +109,12 @@ impl SlotKind {
     }
 }
 
-fn check_kdf_bounds(kdf: KdfParams) -> Result<(), VaultError> {
-    if KDF_M_KIB.contains(&kdf.m_kib)
-        && KDF_T_COST.contains(&kdf.t_cost)
-        && KDF_P_COST.contains(&kdf.p_cost)
-    {
-        Ok(())
-    } else {
-        Err(VaultError::Format)
+impl From<KdfError> for VaultError {
+    fn from(err: KdfError) -> Self {
+        match err {
+            KdfError::OutOfBounds => Self::Format,
+            KdfError::OutOfMemory | KdfError::Failed(_) => Self::System(err.to_string()),
+        }
     }
 }
 
@@ -145,7 +138,7 @@ impl Slot {
         vault_id: &[u8; VAULT_ID_LEN],
         dek: &[u8; KEY_LEN],
     ) -> Result<Self, VaultError> {
-        check_kdf_bounds(kdf)?;
+        kdf::check_bounds(kdf)?;
         if !kind.accepts_param(cred_param) {
             return Err(VaultError::Format);
         }
@@ -157,7 +150,7 @@ impl Slot {
             wrap_nonce: random_bytes().map_err(VaultError::System)?,
             wrapped_dek: [0; WRAPPED_KEY_LEN],
         };
-        let kek = derive_key(canonical, &slot.salt, kdf).map_err(VaultError::System)?;
+        let kek = kdf::derive_key(canonical, &slot.salt, kdf)?;
         slot.wrapped_dek = seal(&kek, &slot.wrap_nonce, dek, &slot.aad(vault_id))?
             .try_into()
             .map_err(|_| VaultError::System("unexpected wrapped key length".to_owned()))?;
@@ -170,7 +163,7 @@ impl Slot {
         canonical: &str,
         vault_id: &[u8; VAULT_ID_LEN],
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
-        let kek = derive_key(canonical, &self.salt, self.kdf).map_err(VaultError::System)?;
+        let kek = kdf::derive_key(canonical, &self.salt, self.kdf)?;
         let plain = unseal(
             &kek,
             &self.wrap_nonce,
@@ -226,7 +219,7 @@ impl Slot {
         {
             return Err(VaultError::Format);
         }
-        check_kdf_bounds(kdf)?;
+        kdf::check_bounds(kdf)?;
         Ok(Self {
             kind,
             cred_param,
@@ -258,6 +251,7 @@ impl Header {
         out.extend_from_slice(&self.vault_id);
         out.push(SLOT_COUNT);
         for slot in &self.slots {
+            debug_assert_eq!(kdf::check_bounds(slot.kdf), Ok(()));
             out.extend_from_slice(&slot.descriptor());
             out.extend_from_slice(&slot.wrapped_dek);
         }
@@ -484,7 +478,7 @@ fn unseal(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::crypto::kdf_calls;
+    use crate::kdf::kdf_calls;
     use std::sync::OnceLock;
 
     pub(crate) const TEST_ROTUNDA: &str = "coffer-rotunda-v1:4:03=fox;11=lantern;20=acorn;35=map";

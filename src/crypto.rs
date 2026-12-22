@@ -1,10 +1,11 @@
-use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
     XChaCha20Poly1305,
 };
 use rand::{rngs::SysRng, TryRng};
 use zeroize::Zeroizing;
+
+use crate::kdf::{argon2id, KdfParams};
 
 /// Version 2 and 3 envelope format: `[version][salt 16][wrap_nonce 24][wrapped_key][payload_nonce 24][ciphertext]`.
 /// The credential-derived key only wraps a random data key; the ledger is encrypted with that
@@ -20,14 +21,6 @@ pub(crate) const KEY_LEN: usize = 32;
 /// XChaCha20-Poly1305 ciphertext overhead for a 32-byte key.
 pub(crate) const WRAPPED_KEY_LEN: usize = KEY_LEN + 16;
 
-/// Argon2id cost parameters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KdfParams {
-    pub m_kib: u32,
-    pub t_cost: u32,
-    pub p_cost: u32,
-}
-
 /// Fixed by the version 2 and 3 formats, which do not store their parameters:
 /// 64 MiB memory, 3 iterations, 1 parallelism.
 const STORY_KDF: KdfParams = KdfParams {
@@ -35,17 +28,6 @@ const STORY_KDF: KdfParams = KdfParams {
     t_cost: 3,
     p_cost: 1,
 };
-
-#[cfg(test)]
-thread_local! {
-    static KDF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Argon2id runs started on the calling thread so far.
-#[cfg(test)]
-pub(crate) fn kdf_calls() -> usize {
-    KDF_CALLS.get()
-}
 
 /// Cached per unlock so saves avoid Argon2id. Dropped on lock / wrong credential.
 #[derive(Debug)]
@@ -61,30 +43,6 @@ struct EnvelopeHeader {
     salt: [u8; SALT_LEN],
     wrap_nonce: [u8; NONCE_LEN],
     wrapped_key: [u8; WRAPPED_KEY_LEN],
-}
-
-/// Derives a 32-byte key from the credential using Argon2id.
-/// The salt must be unique per file or key slot (stored alongside the ciphertext).
-/// The returned key is zeroized when dropped so it does not linger in memory.
-pub(crate) fn derive_key(
-    secret: &str,
-    salt: &[u8; SALT_LEN],
-    kdf: KdfParams,
-) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
-    let params = Params::new(kdf.m_kib, kdf.t_cost, kdf.p_cost, Some(KEY_LEN))
-        .map_err(|e| format!("argon2 params: {e}"))?;
-
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-
-    #[cfg(test)]
-    KDF_CALLS.set(KDF_CALLS.get() + 1);
-
-    let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    argon2
-        .hash_password_into(secret.as_bytes(), salt, key.as_mut())
-        .map_err(|e| format!("key derivation failed: {e}"))?;
-
-    Ok(key)
 }
 
 pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
@@ -148,7 +106,7 @@ fn unwrap_data_key(
 
 fn build_envelope_header(secret: &str, data_key: &[u8; KEY_LEN]) -> Result<EnvelopeHeader, String> {
     let salt = random_bytes::<SALT_LEN>()?;
-    let pin_key = derive_key(secret, &salt, STORY_KDF)?;
+    let pin_key = argon2id(secret, &salt, STORY_KDF).map_err(|e| e.to_string())?;
     let (wrap_nonce, wrapped_key) = wrap_data_key(&pin_key, data_key)?;
     Ok(EnvelopeHeader {
         salt,
@@ -263,7 +221,7 @@ pub fn decrypt(encrypted: &[u8], pin: &str) -> Result<(Zeroizing<Vec<u8>>, Sessi
 
     let ciphertext = &encrypted[offset..];
 
-    let pin_key = derive_key(pin, &salt, STORY_KDF)?;
+    let pin_key = argon2id(pin, &salt, STORY_KDF).map_err(|e| e.to_string())?;
     let data_key = unwrap_data_key(&pin_key, &wrap_nonce, &wrapped_key)?;
     let plaintext = decrypt_with_key(&data_key, &payload_nonce, ciphertext)?;
 
@@ -283,6 +241,7 @@ pub fn decrypt(encrypted: &[u8], pin: &str) -> Result<(Zeroizing<Vec<u8>>, Sessi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kdf::kdf_calls;
 
     #[test]
     fn roundtrip_encrypt_decrypt() {
