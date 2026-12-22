@@ -45,7 +45,7 @@ pub fn label(id: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
-fn sample_below(
+pub(crate) fn sample_below(
     upper: usize,
     next_u64: &mut impl FnMut() -> Result<u64, String>,
 ) -> Result<usize, String> {
@@ -67,7 +67,7 @@ fn sys_rng_next_u64(context: &'static str) -> impl FnMut() -> Result<u64, String
     move || rng.try_next_u64().map_err(|e| format!("{context}: {e}"))
 }
 
-fn shuffled_ids(
+pub(crate) fn shuffled_ids(
     next_u64: &mut impl FnMut() -> Result<u64, String>,
 ) -> Result<Vec<&'static str>, String> {
     let mut ids: Vec<_> = CATALOG.iter().map(|(id, _)| *id).collect();

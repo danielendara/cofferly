@@ -19,6 +19,7 @@ mod money;
 mod print_html;
 mod prompts;
 mod recovery_code;
+mod rotunda;
 mod story;
 mod theme;
 mod views;
