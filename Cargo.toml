@@ -11,7 +11,7 @@ name = "Cofferly"
 path = "src/main.rs"
 
 [dependencies]
-argon2 = "0.6"
+argon2 = { version = "0.6", features = ["zeroize"] }
 chacha20poly1305 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7"
@@ -40,6 +40,13 @@ cast_sign_loss = "warn"
 cast_possible_wrap = "warn"
 undocumented_unsafe_blocks = "warn"
 allow_attributes_without_reason = "warn"
+
+# Argon2id is too slow for the tests and debug runs without optimization.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 opt-level = 2

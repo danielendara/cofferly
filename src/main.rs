@@ -14,6 +14,7 @@ mod data;
 mod envelope_v4;
 mod export_csv;
 mod io;
+mod kdf;
 mod money;
 mod print_html;
 mod prompts;
