@@ -63,6 +63,12 @@ impl From<SessionCrypto> for VaultSession {
     }
 }
 
+impl From<V4Session> for VaultSession {
+    fn from(session: V4Session) -> Self {
+        Self::V4(Box::new(session))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct EnvelopeHeader {
     salt: [u8; SALT_LEN],

@@ -184,13 +184,13 @@ pub fn open_v4(
     bytes: &[u8],
     kind: SlotKind,
     canonical: &str,
-) -> Result<(AppData, VaultSession), VaultError> {
+) -> Result<(AppData, V4Session), VaultError> {
     let (plain, session) = V4Session::open(bytes, kind, canonical)?;
     let data = serde_json::from_slice::<AppData>(&plain)
         .ok()
         .and_then(crate::data::normalize_app_data)
         .ok_or(VaultError::Damaged)?;
-    Ok((data, VaultSession::V4(Box::new(session))))
+    Ok((data, session))
 }
 
 /// Decrypt a backup with the Coffer Story entered for it.
@@ -272,6 +272,12 @@ pub fn load_raw(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+fn to_json(data: &AppData) -> Result<Zeroizing<Vec<u8>>, String> {
+    serde_json::to_vec(data)
+        .map(Zeroizing::new)
+        .map_err(|err| format!("Failed to serialize data: {err}"))
+}
+
 /// Encrypt and write `data`, returning the ciphertext so callers can cache it
 /// without a redundant disk read.
 pub fn save_encrypted(
@@ -280,9 +286,7 @@ pub fn save_encrypted(
     pin: &str,
     session: &mut Option<SessionCrypto>,
 ) -> Result<Vec<u8>, String> {
-    let json = Zeroizing::new(
-        serde_json::to_vec(data).map_err(|err| format!("Failed to serialize data: {err}"))?,
-    );
+    let json = to_json(data)?;
     let encrypted = crate::crypto::encrypt(&json, pin, session)?;
 
     write_atomically(path, &encrypted)?;
@@ -297,9 +301,7 @@ pub fn save_vault(
     pin: &str,
     session: &mut Option<VaultSession>,
 ) -> Result<Vec<u8>, String> {
-    let json = Zeroizing::new(
-        serde_json::to_vec(data).map_err(|err| format!("Failed to serialize data: {err}"))?,
-    );
+    let json = to_json(data)?;
     let encrypted = match session {
         Some(VaultSession::V4(session)) => session.seal(&json).map_err(|err| err.to_string())?,
         Some(VaultSession::Story(session)) => session.encrypt_payload(&json)?,
@@ -312,6 +314,50 @@ pub fn save_vault(
     };
     write_atomically(path, &encrypted)?;
     Ok(encrypted)
+}
+
+/// Why a version 4 vault was not written. The file is as it was in both cases.
+#[derive(Debug, PartialEq, Eq)]
+pub enum V4WriteError {
+    /// The file is not the one this app read, so it was not replaced.
+    Changed,
+    Failed(String),
+}
+
+impl From<String> for V4WriteError {
+    fn from(err: String) -> Self {
+        Self::Failed(err)
+    }
+}
+
+/// Seals `data` with `session` and writes it, but only while the file at `path` still holds
+/// `expected` (`None`: there is no file). Returns the bytes written.
+pub fn write_v4_if_unchanged(
+    path: &Path,
+    expected: Option<&[u8]>,
+    data: &AppData,
+    session: &V4Session,
+) -> Result<Vec<u8>, V4WriteError> {
+    let sealed = session
+        .seal(&to_json(data)?)
+        .map_err(|err| err.to_string())?;
+    if load_raw(path)?.as_deref() != expected {
+        return Err(V4WriteError::Changed);
+    }
+    if expected.is_some() {
+        write_atomically(path, &sealed)?;
+    } else {
+        write_new_atomically(path, &sealed)?;
+    }
+    Ok(sealed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next vault write on this thread fail after its temp file is complete, in
+    /// place of the rename.
+    pub(crate) static FAIL_NEXT_RENAME: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 fn write_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
@@ -336,6 +382,7 @@ fn write_new_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// A complete, synced file next to its destination. Only the rename is left to do.
 fn synced_temp_file(parent: &Path, contents: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     let mut temp_file = tempfile::NamedTempFile::new_in(parent).map_err(|err| err.to_string())?;
@@ -346,6 +393,10 @@ fn synced_temp_file(parent: &Path, contents: &[u8]) -> Result<tempfile::NamedTem
         .as_file_mut()
         .sync_all()
         .map_err(|err| err.to_string())?;
+    #[cfg(test)]
+    if FAIL_NEXT_RENAME.replace(false) {
+        return Err("injected rename failure".to_owned());
+    }
     Ok(temp_file)
 }
 

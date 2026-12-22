@@ -21,7 +21,13 @@ impl CofferlyApp {
     pub fn lock_screen(&mut self, ui: &mut egui::Ui) {
         match self.lock_mode {
             LockMode::LegacyPin => {}
-            LockMode::RotundaUnlock | LockMode::RotundaRecovery => {
+            LockMode::RotundaUnlock
+            | LockMode::RotundaRecovery
+            | LockMode::RotundaSetup
+            | LockMode::RotundaReveal
+            | LockMode::RotundaConfirm
+            | LockMode::RecoveryShow
+            | LockMode::RecoveryConfirm => {
                 self.rotunda_lock_screen(ui);
                 return;
             }
@@ -607,7 +613,13 @@ impl CofferlyApp {
 
     fn rotunda_lock_screen(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        self.begin_rotunda_frame(&ctx);
+        match self.lock_mode {
+            LockMode::RotundaSetup | LockMode::RotundaReveal | LockMode::RecoveryShow => {
+                crate::forget_typed_recovery_code(&ctx);
+            }
+            // Screens that take a key keep Space for peeking.
+            _ => self.begin_rotunda_frame(&ctx),
+        }
         // Taken before the rows run, so a list opened this frame first draws in the next one
         // and does not also react to the Enter that opened it.
         let chooser = self.rotunda.as_ref().and_then(|screen| screen.chooser);
@@ -631,10 +643,14 @@ impl CofferlyApp {
                             .inner_margin(egui::Margin::same(16))
                             .show(ui, |ui| {
                                 ui.set_width(ROTUNDA_CARD_WIDTH);
-                                if self.lock_mode == LockMode::RotundaRecovery {
-                                    self.recovery_code_panel(ui);
-                                } else {
-                                    self.rotunda_panel(ui);
+                                match self.lock_mode {
+                                    LockMode::RotundaSetup => self.rotunda_setup_panel(ui),
+                                    LockMode::RotundaReveal => self.layout_reveal_panel(ui),
+                                    LockMode::RecoveryShow => self.recovery_show_panel(ui),
+                                    LockMode::RotundaRecovery | LockMode::RecoveryConfirm => {
+                                        self.recovery_code_panel(ui);
+                                    }
+                                    _ => self.rotunda_panel(ui),
                                 }
                             });
                         ui.add_space(6.0);
@@ -674,7 +690,7 @@ impl CofferlyApp {
                 .strong()
                 .color(theme::TEXT_PRIMARY),
         );
-        if let Some(remaining) = self.unlock_cooldown_remaining() {
+        if let Some(remaining) = self.rotunda_cooldown_remaining() {
             ui.ctx()
                 .request_repaint_after(remaining.min(std::time::Duration::from_secs(1)));
             ui.label(
@@ -710,7 +726,13 @@ impl CofferlyApp {
         let any_placed = screen.placed() > 0;
         let alcoves = screen.alcoves();
         let input_enabled = self.rotunda_input_enabled();
-        self.rotunda_heading(ui, "Welcome back", &guidance);
+        let confirming = self.lock_mode == LockMode::RotundaConfirm;
+        let heading = if confirming {
+            "Confirm your layout"
+        } else {
+            "Welcome back"
+        };
+        self.rotunda_heading(ui, heading, &guidance);
 
         crate::show_live_status(
             ui,
@@ -757,12 +779,169 @@ impl CofferlyApp {
             {
                 self.clear_rotunda_entry();
             }
-            if ui
+            if confirming {
+                if ui
+                    .add_enabled(!self.unlocking, egui::Button::new("Back"))
+                    .clicked()
+                {
+                    self.back_to_layout();
+                }
+                self.cancel_enrollment_button(ui);
+            } else if ui
                 .add_enabled(!self.unlocking, egui::Button::new("Use Recovery Code"))
                 .clicked()
             {
                 self.show_recovery_code_entry();
             }
+        });
+    }
+
+    fn cancel_enrollment_button(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add_enabled(!self.unlocking, egui::Button::new("Cancel"))
+            .clicked()
+        {
+            crate::forget_typed_recovery_code(ui.ctx());
+            self.cancel_enrollment();
+        }
+    }
+
+    /// First run: nothing is created until the parent asks for it.
+    fn rotunda_setup_panel(&mut self, ui: &mut egui::Ui) {
+        self.rotunda_heading(
+            ui,
+            "Set up the Coffer Rotunda",
+            "Cofferly creates a layout of objects for you to remember, and a Recovery Code to print.",
+        );
+        let left = self.layout_budget.left();
+        ui.add_space(10.0);
+        let start = primary_button("Show my layout");
+        if ui.add_enabled(!self.unlocking && left > 0, start).clicked() {
+            self.start_rotunda_setup();
+        }
+        if self.layout_budget.is_used() {
+            ui.label(
+                egui::RichText::new(format!("{left} left"))
+                    .size(12.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        }
+        if left == 0 {
+            ui.label("Close and reopen Cofferly to start again.");
+        }
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("Moving from another PC? Restore a Cofferly backup instead.")
+                .size(12.0)
+                .color(theme::LOCK_TEXT_SECONDARY),
+        );
+        if ui
+            .add_enabled(
+                self.can_start_restore(),
+                egui::Button::new("Restore from backup…"),
+            )
+            .clicked()
+        {
+            self.restore_from_backup();
+        }
+    }
+
+    /// The one screen that shows a layout.
+    fn layout_reveal_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(enrollment) = &self.enrollment else {
+            return;
+        };
+        let guidance = if enrollment.is_rewrap() {
+            "Remember where each object stands. Your old layout stops working once this one is confirmed. Your Recovery Code stays the same."
+        } else {
+            "Remember where each object stands. Order does not matter. Cofferly never prints this layout."
+        };
+        self.rotunda_heading(ui, "Your new Rotunda layout", guidance);
+        ui.add_space(10.0);
+        if let Some(layout) = enrollment.layout() {
+            ui.horizontal_wrapped(|ui| {
+                for (pedestal, object) in layout.placements() {
+                    ui.group(|ui| {
+                        ui.set_width(150.0);
+                        ui.vertical_centered(|ui| {
+                            if let Some(texture) = self.story_icon_textures.get(object.id()) {
+                                ui.add(
+                                    egui::Image::new(texture)
+                                        .fit_to_exact_size(egui::vec2(48.0, 48.0)),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(object.label())
+                                    .size(16.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                egui::RichText::new(pedestal.name())
+                                    .size(13.0)
+                                    .color(theme::GOLD_TEXT),
+                            );
+                        });
+                    });
+                }
+            });
+        }
+        ui.add_space(10.0);
+        let left = self.layout_budget.left();
+        ui.horizontal(|ui| {
+            if ui.add(primary_button("I know it — continue")).clicked() {
+                self.continue_from_layout();
+            }
+            if ui
+                .add_enabled(left > 0, egui::Button::new("Show a different layout"))
+                .clicked()
+            {
+                if let Err(err) = self.show_another_layout() {
+                    self.set_status_err(err);
+                }
+            }
+            ui.label(format!("{left} left"));
+            self.cancel_enrollment_button(ui);
+        });
+    }
+
+    fn recovery_show_panel(&mut self, ui: &mut egui::Ui) {
+        self.rotunda_heading(
+            ui,
+            "Your Recovery Code",
+            "It opens your vault if you forget your layout. Print it or write it down, and store it away from the computer.",
+        );
+        let Some(enrollment) = self.enrollment.as_mut() else {
+            return;
+        };
+        ui.add_space(10.0);
+        if let Some(code) = enrollment.code() {
+            ui.label(
+                egui::RichText::new(code.display_text().as_str())
+                    .size(22.0)
+                    .strong()
+                    .monospace()
+                    .color(theme::TEXT_PRIMARY),
+            );
+        }
+        ui.add_space(10.0);
+        ui.checkbox(
+            &mut enrollment.acknowledged,
+            "I printed it or wrote it down",
+        );
+        let acknowledged = enrollment.acknowledged;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Print recovery card").clicked() {
+                self.print_recovery_code_card();
+            }
+            if ui
+                .add_enabled(acknowledged, primary_button("Continue"))
+                .clicked()
+            {
+                self.continue_from_recovery_code();
+            }
+            self.cancel_enrollment_button(ui);
         });
     }
 
@@ -990,9 +1169,15 @@ impl CofferlyApp {
     fn recovery_code_panel(&mut self, ui: &mut egui::Ui) {
         use crate::rotunda_unlock::{recovery_field_id, FocusTarget, RECOVERY_INPUT_CHARS};
 
+        let confirming = self.lock_mode == LockMode::RecoveryConfirm;
+        let (heading, action) = if confirming {
+            ("Confirm your Recovery Code", "Confirm")
+        } else {
+            ("Use Recovery Code", "Unlock")
+        };
         self.rotunda_heading(
             ui,
-            "Use Recovery Code",
+            heading,
             "Spaces, hyphens and letter case do not matter.",
         );
         let enabled = self.rotunda_input_enabled();
@@ -1023,12 +1208,20 @@ impl CofferlyApp {
         let has_text = !screen.recovery_input.is_empty();
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let unlock = ui.add_enabled(enabled && has_text, egui::Button::new("Unlock"));
+            let unlock = ui.add_enabled(enabled && has_text, egui::Button::new(action));
             if unlock.clicked() || (submitted && has_text) {
                 self.submit_recovery_code();
             }
             self.hold_to_peek_button(ui);
-            if ui
+            if confirming {
+                if ui
+                    .add_enabled(!self.unlocking, egui::Button::new("Back"))
+                    .clicked()
+                {
+                    self.back_to_recovery_code();
+                }
+                self.cancel_enrollment_button(ui);
+            } else if ui
                 .add_enabled(!self.unlocking, egui::Button::new("Back to the Rotunda"))
                 .clicked()
             {
@@ -1522,9 +1715,15 @@ impl CofferlyApp {
                             egui::Stroke::new(1.0, theme::BORDER),
                             theme::TEXT_PRIMARY,
                             |ui| {
+                                let v4 = self.session.as_ref().is_some_and(crate::VaultSession::is_v4);
+                                let (key, previous_key) = if v4 {
+                                    ("Rotunda layout or Recovery Code", "previous layout or Recovery Code")
+                                } else {
+                                    ("Coffer Story", "previous Coffer Story")
+                                };
                                 let (last_backup, color) = match &self.last_backup {
                                     Some(date) if self.last_backup_predates_story => (
-                                        format!("Last backup: {date} (uses your previous Coffer Story). Back up again."),
+                                        format!("Last backup: {date} (uses your {previous_key}). Back up again."),
                                         theme::NEGATIVE,
                                     ),
                                     Some(date) => (format!("Last backup: {date}"), theme::TEXT_PRIMARY),
@@ -1537,9 +1736,9 @@ impl CofferlyApp {
                                         .color(color),
                                 );
                                 ui.label(
-                                    egui::RichText::new(
-                                        "The backup stays encrypted. Restoring it needs the Coffer Story that was in use when it was made.",
-                                    )
+                                    egui::RichText::new(format!(
+                                        "The backup stays encrypted. Restoring it needs the {key} that was in use when it was made.",
+                                    ))
                                     .size(11.0)
                                     .color(theme::TEXT_SECONDARY),
                                 );
@@ -1602,11 +1801,21 @@ impl CofferlyApp {
                                 |ui| {
                                     ui.label(
                                         egui::RichText::new(
-                                            "Changing them is not available in this version.",
+                                            "A new Recovery Code replaces the old one. To set a new layout, lock Cofferly and unlock it with your Recovery Code.",
                                         )
                                         .size(12.0)
                                         .color(theme::TEXT_SECONDARY),
                                     );
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_sized(
+                                            [210.0, 38.0],
+                                            primary_button("Issue a new Recovery Code"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.begin_recovery_reissue();
+                                    }
                                 },
                             );
                         } else {
@@ -2312,6 +2521,15 @@ impl CofferlyApp {
             self.begin_entry_edit(entry_index);
         }
     }
+}
+
+fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(
+        egui::RichText::new(text)
+            .strong()
+            .color(egui::Color32::WHITE),
+    )
+    .fill(theme::ACCENT_DARK)
 }
 
 fn paint_tile(

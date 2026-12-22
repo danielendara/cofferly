@@ -4,13 +4,6 @@
 //! whether it succeeds or fails.
 //!
 //! The floor and ceiling are part of the version 4 file format (see `envelope_v4`).
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "calibration and the version 4 path are wired to a screen in a later slice"
-    )
-)]
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use std::fmt;
@@ -151,6 +144,13 @@ pub struct Calibration {
     pub params: KdfParams,
     /// Can exceed `T_MAX` only when `params` is the floor.
     pub run_time: Duration,
+}
+
+impl Calibration {
+    /// Whether even the lowest accepted cost is slow on this computer.
+    pub fn is_slow(&self) -> bool {
+        self.run_time > T_MAX
+    }
 }
 
 /// Picks the parameters for a new vault on this computer. Takes several Argon2id runs, so

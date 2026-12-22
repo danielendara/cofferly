@@ -8,9 +8,9 @@ use eframe::egui;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::{random_bytes, VaultSession};
+use crate::crypto::random_bytes;
 use crate::data::AppData;
-use crate::envelope_v4::{rotunda_k, SlotKind, VaultError};
+use crate::envelope_v4::{rotunda_k, SlotKind, V4Session, VaultError};
 use crate::recovery_code::RecoveryCode;
 use crate::rotunda::{ObjectId, PedestalId, RotundaEntry, ALCOVES};
 use crate::{format_cooldown, io, story, BackgroundCryptoResult, CofferlyApp, LockMode};
@@ -135,10 +135,14 @@ pub(crate) struct RotundaUnlock {
 impl RotundaUnlock {
     /// Reads the placement count from the vault's header; nothing else is trusted yet.
     pub(crate) fn for_vault(vault: &[u8]) -> Result<Self, VaultError> {
-        let k = rotunda_k(vault)?;
+        Self::new(rotunda_k(vault)?).map_err(|_| VaultError::Format)
+    }
+
+    /// An empty entry for a layout of `k` objects.
+    pub(crate) fn new(k: u8) -> Result<Self, String> {
         let mut screen = Self {
             k,
-            entry: RotundaEntry::new(k).map_err(|_| VaultError::Format)?,
+            entry: RotundaEntry::new(k)?,
             turn: 0,
             wheel: story::CATALOG.iter().map(|(id, _)| *id).collect(),
             chooser: None,
@@ -166,6 +170,13 @@ impl RotundaUnlock {
         if let Ok(bytes) = random_bytes() {
             self.turn = u16::from_le_bytes(bytes);
         }
+    }
+
+    /// Back to how a new screen starts, including a peek that must see Space up first.
+    pub(crate) fn reset(&mut self) {
+        self.restart();
+        self.peek = Peek::default();
+        self.last_input = None;
     }
 
     pub(crate) fn k(&self) -> u8 {
@@ -250,6 +261,11 @@ pub(crate) fn hold_button_id() -> egui::Id {
 
 pub(crate) fn recovery_field_id() -> egui::Id {
     egui::Id::unique("rotunda_recovery_code")
+}
+
+/// Drops the Recovery Code field's undo history, which would otherwise keep what was typed.
+pub(crate) fn forget_typed_recovery_code(ctx: &egui::Context) {
+    egui::text_edit::TextEditState::default().store(ctx, recovery_field_id());
 }
 
 /// Removes Space from this frame's events before any widget sees it. egui activates the
@@ -379,8 +395,7 @@ impl CofferlyApp {
             ctx.request_repaint_after(Duration::from_secs_f64((ENTRY_IDLE_CLEAR - idle).max(0.0)));
         }
         if screen.recovery_input.is_empty() {
-            // The field's undo history would otherwise keep what was typed.
-            egui::text_edit::TextEditState::default().store(ctx, recovery_field_id());
+            forget_typed_recovery_code(ctx);
         }
         if let Some((_, shown_at)) = &mut screen.announcement {
             if now - *shown_at.get_or_insert(now) >= ANNOUNCEMENT_SECONDS {
@@ -427,15 +442,20 @@ impl CofferlyApp {
     pub(crate) fn leave_rotunda_screen(&mut self) {
         self.unlock_epoch = self.unlock_epoch.wrapping_add(1);
         if let Some(screen) = self.rotunda.as_mut() {
-            screen.restart();
-            screen.peek = Peek::default();
-            screen.last_input = None;
+            screen.reset();
             self.lock_mode = LockMode::RotundaUnlock;
         }
     }
 
     pub(crate) fn rotunda_input_enabled(&self) -> bool {
-        self.save_enabled && !self.unlocking && self.unlock_cooldown_remaining().is_none()
+        self.save_enabled && !self.unlocking && self.rotunda_cooldown_remaining().is_none()
+    }
+
+    /// The cooldown as the Rotunda screens see it. It slows unlock attempts only, not
+    /// confirming a layout or code that was just shown.
+    pub(crate) fn rotunda_cooldown_remaining(&self) -> Option<Duration> {
+        self.unlock_cooldown_remaining()
+            .filter(|_| self.enrollment.is_none())
     }
 
     pub(crate) fn open_object_list(&mut self, pedestal: PedestalId) {
@@ -538,7 +558,11 @@ impl CofferlyApp {
             Ok(canonical) => {
                 #[cfg(test)]
                 LAST_SEALED.set(Some(canonical.to_string()));
-                self.start_v4_unlock(SlotKind::Rotunda, canonical);
+                if self.lock_mode == LockMode::RotundaConfirm {
+                    self.confirm_layout(&canonical);
+                } else {
+                    self.start_v4_unlock(SlotKind::Rotunda, canonical);
+                }
             }
             Err(err) => self.set_status_err(err),
         }
@@ -555,7 +579,11 @@ impl CofferlyApp {
         match RecoveryCode::parse(&screen.recovery_input) {
             Ok(code) => {
                 screen.recovery_input.zeroize();
-                self.start_v4_unlock(SlotKind::RecoveryCode, code.canonical());
+                if self.lock_mode == LockMode::RecoveryConfirm {
+                    self.confirm_recovery_code(&code);
+                } else {
+                    self.start_v4_unlock(SlotKind::RecoveryCode, code.canonical());
+                }
             }
             Err(err) => self.set_status_err(err.to_string()),
         }
@@ -563,7 +591,7 @@ impl CofferlyApp {
 
     /// Reports an active cooldown. False while an unlock is already running.
     fn unlock_allowed(&mut self) -> bool {
-        if let Some(remaining) = self.unlock_cooldown_remaining() {
+        if let Some(remaining) = self.rotunda_cooldown_remaining() {
             self.leave_entry_empty();
             self.set_status_err(format!(
                 "Too many wrong attempts. Try again in {}.",
@@ -573,7 +601,7 @@ impl CofferlyApp {
         self.rotunda_input_enabled()
     }
 
-    fn leave_entry_empty(&mut self) {
+    pub(crate) fn leave_entry_empty(&mut self) {
         if let Some(screen) = self.rotunda.as_mut() {
             screen.restart();
         }
@@ -591,14 +619,19 @@ impl CofferlyApp {
         self.set_status_info("Unlocking…");
         std::thread::spawn(move || {
             let outcome = io::open_v4(&raw, kind, &canonical);
-            let _ = tx.send(BackgroundCryptoResult::V4Unlock { epoch, outcome });
+            let _ = tx.send(BackgroundCryptoResult::V4Unlock {
+                epoch,
+                kind,
+                outcome,
+            });
         });
     }
 
     pub(crate) fn apply_v4_unlock(
         &mut self,
         epoch: u64,
-        outcome: Result<(AppData, VaultSession), VaultError>,
+        kind: SlotKind,
+        outcome: Result<(AppData, V4Session), VaultError>,
     ) {
         if epoch != self.unlock_epoch {
             // The screen this belonged to is gone. Dropping the session wipes its key.
@@ -607,7 +640,12 @@ impl CofferlyApp {
         match outcome {
             Ok((data, session)) => {
                 self.leave_rotunda_screen();
-                self.apply_unlock(data, session);
+                match kind {
+                    SlotKind::Rotunda => {
+                        self.apply_unlock(data, session);
+                    }
+                    SlotKind::RecoveryCode => self.begin_layout_replacement(data, session),
+                }
             }
             Err(err) => {
                 self.leave_entry_empty();

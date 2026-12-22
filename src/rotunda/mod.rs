@@ -5,11 +5,7 @@
 //! pure, so every view of the Rotunda shares them and cannot disagree.
 #![cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        unused_imports,
-        reason = "no screen draws the chamber or generates a layout yet"
-    )
+    expect(dead_code, unused_imports, reason = "no screen draws the chamber yet")
 )]
 
 mod camera;
@@ -19,7 +15,8 @@ mod model;
 pub use camera::{pick, Camera, Ray, Viewport};
 pub use mesh::{chamber, pedestal, Mesh, Vertex};
 pub use model::{
-    decode, encode, generate, Layout, ObjectId, PedestalId, RotundaEntry, ALCOVES, TIERS,
+    decode, encode, generate, Layout, ObjectId, PedestalId, RotundaEntry, ALCOVES, K_DEFAULT,
+    MAX_ENROLLMENT_CANDIDATES, TIERS,
 };
 
 #[cfg(test)]
