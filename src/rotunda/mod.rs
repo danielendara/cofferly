@@ -8,7 +8,7 @@
     expect(
         dead_code,
         unused_imports,
-        reason = "no screen uses the Rotunda model yet"
+        reason = "no screen draws the chamber or generates a layout yet"
     )
 )]
 
@@ -18,7 +18,9 @@ mod model;
 
 pub use camera::{pick, Camera, Ray, Viewport};
 pub use mesh::{chamber, pedestal, Mesh, Vertex};
-pub use model::{decode, encode, generate, Layout, ObjectId, PedestalId, RotundaEntry};
+pub use model::{
+    decode, encode, generate, Layout, ObjectId, PedestalId, RotundaEntry, ALCOVES, TIERS,
+};
 
 #[cfg(test)]
 mod tests {

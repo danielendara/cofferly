@@ -16,7 +16,10 @@
 //! a new format version.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "no screen uses the version 4 vault API yet")
+    expect(
+        dead_code,
+        reason = "no screen creates or rewraps a version 4 vault yet"
+    )
 )]
 
 use chacha20poly1305::{
@@ -301,6 +304,15 @@ impl Header {
     fn payload_aad(&self) -> Vec<u8> {
         [PAYLOAD_AAD_PREFIX, &self.encode()].concat()
     }
+}
+
+/// The number of placements the vault's Rotunda slot asks for. Checks the whole header and
+/// runs no KDF. The value is not authenticated until the vault is opened.
+pub fn rotunda_k(vault: &[u8]) -> Result<u8, VaultError> {
+    let mut input = vault;
+    Ok(Header::decode(&mut input)?
+        .slot(SlotKind::Rotunda)
+        .cred_param)
 }
 
 /// An unlocked version 4 vault: the data key and the header, reused across saves so they
@@ -605,6 +617,18 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ul_08_the_placement_count_is_read_from_the_rotunda_slot_without_a_kdf_run() {
+        let vault = test_vault();
+        let before = kdf_calls();
+        assert_eq!(rotunda_k(&vault), Ok(4));
+        let mut five = vault.clone();
+        five[ROTUNDA_SLOT + 2] = 5;
+        assert_eq!(rotunda_k(&five), Ok(5));
+        assert_eq!(rotunda_k(&vault[..100]), Err(VaultError::Format));
+        assert_eq!(kdf_calls(), before);
     }
 
     #[test]

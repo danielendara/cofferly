@@ -324,7 +324,7 @@ fn prepare_wallet(app: &mut CofferlyApp, show_settings: bool) {
     let session = persist_demo(app, &data);
 
     reset_capture_demo_shell(app, data);
-    app.session = Some(session);
+    app.session = Some(session.into());
     app.parent_unlocked = true;
     app.lock_mode = LockMode::Story;
     app.pending_story = None;

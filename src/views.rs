@@ -13,11 +13,22 @@ use crate::theme::balance_color;
 use crate::{CofferlyApp, EntryFormField, LockMode};
 use crate::{StatusSeverity, APP_NAME, APP_VERSION, PIN_LENGTH};
 
+/// Fits the smallest window, 820 points wide.
+const ROTUNDA_CARD_WIDTH: f32 = 750.0;
+const ROTUNDA_ROW_WIDTH: f32 = 180.0;
+
 impl CofferlyApp {
     pub fn lock_screen(&mut self, ui: &mut egui::Ui) {
-        if self.lock_mode != LockMode::LegacyPin {
-            self.story_lock_screen(ui);
-            return;
+        match self.lock_mode {
+            LockMode::LegacyPin => {}
+            LockMode::RotundaUnlock | LockMode::RotundaRecovery => {
+                self.rotunda_lock_screen(ui);
+                return;
+            }
+            _ => {
+                self.story_lock_screen(ui);
+                return;
+            }
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(self.lock_screen_bg))
@@ -594,6 +605,438 @@ impl CofferlyApp {
         });
     }
 
+    fn rotunda_lock_screen(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.begin_rotunda_frame(&ctx);
+        // Taken before the rows run, so a list opened this frame first draws in the next one
+        // and does not also react to the Enter that opened it.
+        let chooser = self.rotunda.as_ref().and_then(|screen| screen.chooser);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(self.lock_screen_bg))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(APP_NAME)
+                                .size(30.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        egui::Frame::new()
+                            .fill(theme::CARD_BG)
+                            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(egui::CornerRadius::same(14))
+                            .inner_margin(egui::Margin::same(16))
+                            .show(ui, |ui| {
+                                ui.set_width(ROTUNDA_CARD_WIDTH);
+                                if self.lock_mode == LockMode::RotundaRecovery {
+                                    self.recovery_code_panel(ui);
+                                } else {
+                                    self.rotunda_panel(ui);
+                                }
+                            });
+                        ui.add_space(6.0);
+                        let status_color = match self.status.severity {
+                            StatusSeverity::Error => theme::NEGATIVE,
+                            StatusSeverity::Success => theme::POSITIVE,
+                            StatusSeverity::Info => theme::LOCK_TEXT_SECONDARY,
+                        };
+                        crate::show_live_status(
+                            ui,
+                            "rotunda_lock_status",
+                            &self.status.text,
+                            status_color,
+                            13.0,
+                            false,
+                            self.status.severity,
+                        );
+                        ui.label(
+                            egui::RichText::new("Local-only  •  No account  •  No cloud sync")
+                                .size(12.0)
+                                .color(theme::LOCK_TEXT_SECONDARY),
+                        );
+                    });
+                });
+            });
+
+        if let Some(pedestal) = chooser {
+            self.object_list(&ctx, pedestal);
+        }
+    }
+
+    /// The heading, and either the time left in a cooldown or `guidance`.
+    fn rotunda_heading(&self, ui: &mut egui::Ui, heading: &str, guidance: &str) {
+        ui.label(
+            egui::RichText::new(heading)
+                .size(20.0)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+        if let Some(remaining) = self.unlock_cooldown_remaining() {
+            ui.ctx()
+                .request_repaint_after(remaining.min(std::time::Duration::from_secs(1)));
+            ui.label(
+                egui::RichText::new(format!(
+                    "Try again in {}",
+                    crate::format_cooldown(remaining)
+                ))
+                .color(theme::NEGATIVE),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new(guidance)
+                    .size(13.0)
+                    .color(theme::LOCK_TEXT_SECONDARY),
+            );
+        }
+    }
+
+    /// List mode: every pedestal as a row, grouped by alcove.
+    fn rotunda_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(screen) = &self.rotunda else {
+            // The header could not be read; the status line says so.
+            ui.label("Changes are disabled. Move the file aside to start fresh.");
+            return;
+        };
+        let guidance = format!(
+            "Choose a pedestal, then its object, until {} are placed. Hold Space to peek.",
+            screen.k()
+        );
+        let progress = screen.progress_text();
+        let announcement = screen.announcement().to_owned();
+        let complete = screen.is_complete();
+        let any_placed = screen.placed() > 0;
+        let alcoves = screen.alcoves();
+        let input_enabled = self.rotunda_input_enabled();
+        self.rotunda_heading(ui, "Welcome back", &guidance);
+
+        crate::show_live_status(
+            ui,
+            "rotunda_progress",
+            &progress,
+            theme::TEXT_PRIMARY,
+            14.0,
+            true,
+            StatusSeverity::Info,
+        );
+        placement_announcement(ui, &announcement);
+
+        egui::Grid::new("rotunda_alcoves")
+            .num_columns(4)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                for (index, pedestals) in alcoves.into_iter().enumerate() {
+                    self.alcove_group(ui, pedestals, input_enabled);
+                    if index % 4 == 3 {
+                        ui.end_row();
+                    }
+                }
+            });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let seal = egui::Button::new(
+                egui::RichText::new("Seal")
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(theme::ACCENT_DARK)
+            .min_size(egui::vec2(120.0, 36.0));
+            if ui.add_enabled(input_enabled && complete, seal).clicked() {
+                self.seal_rotunda();
+            }
+            self.hold_to_peek_button(ui);
+            if ui
+                .add_enabled(
+                    !self.unlocking && any_placed,
+                    egui::Button::new("Clear all"),
+                )
+                .clicked()
+            {
+                self.clear_rotunda_entry();
+            }
+            if ui
+                .add_enabled(!self.unlocking, egui::Button::new("Use Recovery Code"))
+                .clicked()
+            {
+                self.show_recovery_code_entry();
+            }
+        });
+    }
+
+    /// Shows placements while the pointer is held on it. `begin_rotunda_frame` reads the
+    /// press, so there is nothing to do with the response here.
+    fn hold_to_peek_button(&self, ui: &mut egui::Ui) {
+        let (_, rect) = ui.allocate_space(egui::vec2(130.0, 36.0));
+        let response = ui.interact(
+            rect,
+            crate::rotunda_unlock::hold_button_id(),
+            egui::Sense::click_and_drag(),
+        );
+        let (fill, stroke, text_color, ring) =
+            theme::story_tile_chrome(true, response.hovered(), response.has_focus());
+        paint_tile(ui, rect, fill, stroke, ring);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Hold to peek",
+            egui::FontId::proportional(14.0),
+            text_color,
+        );
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Hold to peek"));
+    }
+
+    fn alcove_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        pedestals: [crate::rotunda::PedestalId; 3],
+        enabled: bool,
+    ) {
+        let alcove = crate::rotunda::ALCOVES[usize::from(pedestals[0].alcove())];
+        ui.vertical(|ui| {
+            ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                node.set_role(egui::accesskit::Role::Group);
+                node.set_label(alcove);
+            });
+            ui.spacing_mut().item_spacing.y = 3.0;
+            // Painted, not a label: the group already carries this name.
+            let (_, title) = ui.allocate_space(egui::vec2(ROTUNDA_ROW_WIDTH, 18.0));
+            ui.painter().text(
+                title.left_center(),
+                egui::Align2::LEFT_CENTER,
+                alcove,
+                egui::FontId::proportional(13.0),
+                theme::GOLD_TEXT,
+            );
+            for pedestal in pedestals {
+                self.pedestal_row(ui, pedestal, enabled);
+            }
+        });
+    }
+
+    fn pedestal_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        pedestal: crate::rotunda::PedestalId,
+        enabled: bool,
+    ) {
+        use crate::rotunda_unlock::{row_id, FocusTarget};
+
+        let Some(screen) = self.rotunda.as_mut() else {
+            return;
+        };
+        let value = screen.row_value(pedestal);
+        let mark = match (screen.is_filled(pedestal), screen.peeking()) {
+            (false, _) => "○",
+            (true, false) => "●",
+            (true, true) => value,
+        };
+        let take_focus = screen.focus_next == Some(FocusTarget::Row(pedestal));
+        if take_focus {
+            screen.focus_next = None;
+        }
+
+        let response = ui
+            .add_enabled_ui(enabled, |ui| {
+                let (_, rect) = ui.allocate_space(egui::vec2(ROTUNDA_ROW_WIDTH, 30.0));
+                ui.interact(rect, row_id(pedestal), egui::Sense::click())
+            })
+            .inner;
+        let rect = response.rect;
+        let (fill, stroke, text_color, ring) =
+            theme::story_tile_chrome(enabled, response.hovered(), response.has_focus());
+        paint_tile(ui, rect, fill, stroke, ring);
+        let tier = crate::rotunda::TIERS[usize::from(pedestal.tier())];
+        ui.painter().text(
+            rect.left_center() + egui::vec2(10.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            tier,
+            egui::FontId::proportional(13.0),
+            text_color,
+        );
+        ui.painter().text(
+            rect.right_center() - egui::vec2(10.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            mark,
+            egui::FontId::proportional(14.0),
+            text_color,
+        );
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                enabled,
+                format!("{} pedestal", pedestal.name()),
+            );
+            info.current_text_value = Some(value.to_owned());
+            info
+        });
+        if take_focus {
+            response.request_focus();
+            response.scroll_to_me(None);
+        } else if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        if response.clicked() {
+            self.open_object_list(pedestal);
+        }
+    }
+
+    fn object_list(&mut self, ctx: &egui::Context, pedestal: crate::rotunda::PedestalId) {
+        let Some(screen) = &self.rotunda else {
+            return;
+        };
+        if screen.chooser != Some(pedestal) {
+            return;
+        }
+        let wheel = screen.wheel.clone();
+        let filled = screen.is_filled(pedestal);
+        let heading = format!("Object for {}", pedestal.name());
+
+        let modal = egui::Modal::new(egui::Id::unique("rotunda_objects")).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.label(
+                egui::RichText::new(&heading)
+                    .size(18.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.scope(|ui| {
+                ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                    node.set_role(egui::accesskit::Role::ListBox);
+                    node.set_label(heading.as_str());
+                });
+                egui::Grid::new("rotunda_object_grid")
+                    .num_columns(crate::rotunda_unlock::OBJECT_COLUMNS)
+                    .spacing([8.0, 8.0])
+                    .show(ui, |ui| {
+                        for (index, id) in wheel.into_iter().enumerate() {
+                            self.object_option(ui, pedestal, id);
+                            if index % crate::rotunda_unlock::OBJECT_COLUMNS
+                                == crate::rotunda_unlock::OBJECT_COLUMNS - 1
+                            {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(filled, egui::Button::new("Clear this pedestal"))
+                    .clicked()
+                {
+                    self.clear_pedestal(pedestal);
+                }
+                if ui.button("Cancel").clicked() {
+                    self.close_object_list();
+                }
+            });
+        });
+        // Escape was handled before the list was drawn, so this is a click outside it.
+        if modal.backdrop_response.clicked() {
+            self.close_object_list();
+        }
+    }
+
+    fn object_option(
+        &mut self,
+        ui: &mut egui::Ui,
+        pedestal: crate::rotunda::PedestalId,
+        id: &'static str,
+    ) {
+        use crate::rotunda_unlock::{object_id, FocusTarget};
+
+        let Some(screen) = self.rotunda.as_mut() else {
+            return;
+        };
+        let enabled = !screen.is_used(id);
+        let take_focus = screen.focus_next == Some(FocusTarget::Object(id));
+        if take_focus {
+            screen.focus_next = None;
+        }
+        let label = crate::story::label(id).unwrap_or(id);
+
+        let response = ui
+            .add_enabled_ui(enabled, |ui| {
+                let (_, rect) = ui.allocate_space(egui::vec2(82.0, 56.0));
+                ui.interact(rect, object_id(id), egui::Sense::click())
+            })
+            .inner;
+        let (fill, stroke, text_color, ring) =
+            theme::story_tile_chrome(enabled, response.hovered(), response.has_focus());
+        paint_tile(ui, response.rect, fill, stroke, ring);
+        if let Some(texture) = self.story_icon_textures.get(id) {
+            draw_story_icon(ui, texture, response.rect);
+        }
+        ui.painter().text(
+            response.rect.center_bottom() - egui::vec2(0.0, 5.0),
+            egui::Align2::CENTER_BOTTOM,
+            label,
+            egui::FontId::proportional(11.0),
+            text_color,
+        );
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, enabled, label));
+        if take_focus {
+            response.request_focus();
+        }
+        if response.clicked() {
+            self.place_object(pedestal, id);
+        }
+    }
+
+    fn recovery_code_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::rotunda_unlock::{recovery_field_id, FocusTarget, RECOVERY_INPUT_CHARS};
+
+        self.rotunda_heading(
+            ui,
+            "Use Recovery Code",
+            "Spaces, hyphens and letter case do not matter.",
+        );
+        let enabled = self.rotunda_input_enabled();
+        let Some(screen) = self.rotunda.as_mut() else {
+            return;
+        };
+        let take_focus = screen.focus_next == Some(FocusTarget::RecoveryCode);
+        if take_focus {
+            screen.focus_next = None;
+        }
+        let cloaked = !screen.peeking();
+        ui.add_space(8.0);
+        let label = ui.label("Recovery Code");
+        let field = ui
+            .add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut *screen.recovery_input)
+                    .id(recovery_field_id())
+                    .password(cloaked)
+                    .char_limit(RECOVERY_INPUT_CHARS)
+                    .desired_width(360.0),
+            )
+            .labelled_by(label.id);
+        if take_focus {
+            field.request_focus();
+        }
+        let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let has_text = !screen.recovery_input.is_empty();
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let unlock = ui.add_enabled(enabled && has_text, egui::Button::new("Unlock"));
+            if unlock.clicked() || (submitted && has_text) {
+                self.submit_recovery_code();
+            }
+            self.hold_to_peek_button(ui);
+            if ui
+                .add_enabled(!self.unlocking, egui::Button::new("Back to the Rotunda"))
+                .clicked()
+            {
+                self.show_rotunda_entry();
+            }
+        });
+    }
+
     /// Restore step 3: show the backup's wallets and confirm the replace.
     fn restore_confirm_panel(&mut self, ui: &mut egui::Ui) {
         let Some(restore) = &self.restore else {
@@ -1148,38 +1591,58 @@ impl CofferlyApp {
                         );
 
                         ui.add_space(12.0);
-                        settings_section(
-                            ui,
-                            "Coffer Story",
-                            "Your generated six-object story encrypts the local wallet file. Keep its recovery copy away from this computer.",
-                            theme::FAINT_BG,
-                            egui::Stroke::new(1.0, theme::BORDER),
-                            theme::TEXT_PRIMARY,
-                            |ui| {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Cofferly does not keep a local bypass. If you lose the story and its recovery card, the encrypted ledger cannot be recovered.",
-                                    )
-                                    .size(12.0)
-                                    .color(theme::TEXT_SECONDARY),
-                                );
-                                ui.add_space(8.0);
-                                if ui
-                                    .add_sized(
-                                        [178.0, 38.0],
-                                        egui::Button::new(
-                                            egui::RichText::new("Change Coffer Story")
-                                                .strong()
-                                                .color(egui::Color32::WHITE),
+                        if self.session.as_ref().is_some_and(crate::VaultSession::is_v4) {
+                            settings_section(
+                                ui,
+                                "Coffer Rotunda",
+                                "Your Rotunda layout and your Recovery Code each open this vault.",
+                                theme::FAINT_BG,
+                                egui::Stroke::new(1.0, theme::BORDER),
+                                theme::TEXT_PRIMARY,
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Changing them is not available in this version.",
                                         )
-                                        .fill(theme::ACCENT_DARK),
-                                    )
-                                    .clicked()
-                                {
-                                    self.begin_story_change();
-                                }
-                            },
-                        );
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                    );
+                                },
+                            );
+                        } else {
+                            settings_section(
+                                ui,
+                                "Coffer Story",
+                                "Your generated six-object story encrypts the local wallet file. Keep its recovery copy away from this computer.",
+                                theme::FAINT_BG,
+                                egui::Stroke::new(1.0, theme::BORDER),
+                                theme::TEXT_PRIMARY,
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Cofferly does not keep a local bypass. If you lose the story and its recovery card, the encrypted ledger cannot be recovered.",
+                                        )
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add_sized(
+                                            [178.0, 38.0],
+                                            egui::Button::new(
+                                                egui::RichText::new("Change Coffer Story")
+                                                    .strong()
+                                                    .color(egui::Color32::WHITE),
+                                            )
+                                            .fill(theme::ACCENT_DARK),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.begin_story_change();
+                                    }
+                                },
+                            );
+                        }
 
                         ui.add_space(12.0);
                         settings_section(
@@ -1849,6 +2312,36 @@ impl CofferlyApp {
             self.begin_entry_edit(entry_index);
         }
     }
+}
+
+fn paint_tile(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    fill: egui::Color32,
+    stroke: egui::Stroke,
+    focus_ring: Option<egui::Stroke>,
+) {
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(8),
+        fill,
+        focus_ring.unwrap_or(stroke),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Tells screen readers about a placement once, without showing it on screen: the visible
+/// rows stay cloaked, and the text leaves the tree again after a moment.
+fn placement_announcement(ui: &mut egui::Ui, text: &str) {
+    let (_, rect) = ui.allocate_space(egui::vec2(1.0, 1.0));
+    let id = egui::Id::unique("rotunda_announcement");
+    ui.interact(rect, id, egui::Sense::hover());
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Status);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_label(text);
+        node.set_value(text);
+    });
 }
 
 fn draw_story_icon(ui: &egui::Ui, texture: &egui::TextureHandle, rect: egui::Rect) {

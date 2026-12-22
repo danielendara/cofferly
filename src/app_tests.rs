@@ -35,6 +35,8 @@ fn test_app() -> (CofferlyApp, TempDir) {
         pending_story: None,
         story_selections: Vec::new(),
         display_order: story::CATALOG.iter().map(|(id, _)| *id).collect(),
+        rotunda: None,
+        unlock_epoch: 0,
         story_icon_textures: HashMap::new(),
         parent_unlocked: true,
         save_enabled: true,
@@ -214,7 +216,7 @@ fn changing_story_rewraps_the_existing_data_key() {
     std::fs::write(&app.data_path, &original).unwrap();
     let (_, session) = crypto::decrypt(&original, &old_secret).unwrap();
     app.raw_bytes = Some(original);
-    app.session = Some(session);
+    app.session = Some(session.into());
     app.parent_unlocked = false;
     app.lock_mode = LockMode::ChangeConfirm;
     let replacement = ["crown", "diamond", "drum", "feather", "fish", "flower"];
@@ -757,7 +759,7 @@ fn cancel_story_migration_drops_the_session_and_returns_to_legacy_pin() {
     )
     .unwrap();
     app.lock_mode = LockMode::MigrateConfirm;
-    app.session = session;
+    app.session = session.map(Into::into);
     app.pending_story = Some(test_story());
 
     app.cancel_story_migration();
@@ -850,7 +852,7 @@ fn unlocked_story_app() -> (CofferlyApp, TempDir, Vec<u8>) {
         crypto::decrypt(&current, &story::encode(&test_story()).unwrap()).unwrap();
     app.data = serde_json::from_slice(&plain).unwrap();
     app.raw_bytes = Some(current.clone());
-    app.session = Some(session);
+    app.session = Some(session.into());
     (app, dir, current)
 }
 
@@ -3026,7 +3028,7 @@ mod weekly_allowance {
     fn settings_turn_on_with_todays_weekday_change_amount_and_turn_off() {
         let (mut app, _dir) = test_app();
         app.parent_unlocked = true;
-        app.session = Some(SessionCrypto::establish(SECRET).unwrap());
+        app.session = Some(SessionCrypto::establish(SECRET).unwrap().into());
         app.prefill_settings_from_selected();
         assert_eq!(app.weekly_allowance_input, "");
         assert!(
@@ -3102,7 +3104,7 @@ mod savings_goal {
     fn unlocked() -> (CofferlyApp, TempDir) {
         let (mut app, dir) = test_app();
         app.parent_unlocked = true;
-        app.session = Some(SessionCrypto::establish(SECRET).unwrap());
+        app.session = Some(SessionCrypto::establish(SECRET).unwrap().into());
         app.prefill_settings_from_selected();
         (app, dir)
     }
