@@ -12,6 +12,9 @@ use egui::{Event, Key, Modifiers};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+#[path = "rotunda_enroll_ui_tests.rs"]
+mod enrollment;
+
 const FOX_AT: &str = "Cobalt Gate, Floor pedestal";
 const LAYOUT: [(&str, &str); 4] = [
     ("Indigo Clock, Spire pedestal", "Map"),
@@ -67,13 +70,11 @@ impl Journey {
     }
 
     fn log(&self, step: &str) {
-        let screen = self.screen();
-        println!(
-            "  {step:<58} {} | peek={} | {:?}",
-            screen.progress_text(),
-            screen.peeking(),
-            self.h.state().status.text
-        );
+        let screen = match &self.h.state().rotunda {
+            Some(screen) => format!("{} | peek={}", screen.progress_text(), screen.peeking()),
+            None => "no entry screen".to_owned(),
+        };
+        println!("  {step:<58} {screen} | {:?}", self.h.state().status.text);
     }
 
     fn screen(&self) -> &RotundaUnlock {
@@ -380,9 +381,12 @@ fn pk_05_no_peek_while_the_key_is_derived() {
     j.assert_cloaked();
     assert!(!j.enabled("Seal"));
     let epoch = j.h.state().unlock_epoch;
-    let outcome = Err(envelope_v4::VaultError::Credential);
-    tx.send(BackgroundCryptoResult::V4Unlock { epoch, outcome })
-        .unwrap();
+    tx.send(BackgroundCryptoResult::V4Unlock {
+        epoch,
+        kind: SlotKind::Rotunda,
+        outcome: Err(envelope_v4::VaultError::Credential),
+    })
+    .unwrap();
     j.h.run_steps(2);
     j.log("attempt failed, Space still down");
     assert!(!j.screen().peeking());
@@ -536,18 +540,6 @@ fn ul_02_a_wrong_recovery_code_shares_the_failure_count() {
     );
     j.click("Back to the Rotunda");
     assert!(!j.enabled("Seal"), "the cooldown covers both ways in");
-}
-
-#[test]
-fn the_right_recovery_code_opens_the_vault_and_locks_back_to_the_rotunda() {
-    let mut j = Journey::open("Recovery Code", fixture_vault());
-    j.click("Use Recovery Code");
-    type_recovery_code(&mut j, TEST_RECOVERY);
-    j.finish();
-    assert!(j.h.state().parent_unlocked);
-    assert!(j.screen().recovery_input.is_empty());
-    click(&mut j.h, "Lock");
-    assert_eq!(j.h.state().lock_mode, LockMode::RotundaUnlock);
 }
 
 #[test]
@@ -707,8 +699,12 @@ fn a_result_from_a_screen_that_was_left_is_dropped() {
     j.h.state_mut().unlock_rx = Some(rx);
     let outcome = io::open_v4(fixture_vault(), SlotKind::Rotunda, TEST_ROTUNDA);
     assert!(outcome.is_ok());
-    tx.send(BackgroundCryptoResult::V4Unlock { epoch, outcome })
-        .unwrap();
+    tx.send(BackgroundCryptoResult::V4Unlock {
+        epoch,
+        kind: SlotKind::Rotunda,
+        outcome,
+    })
+    .unwrap();
     j.h.run_steps(2);
     j.log("result from an older epoch arrives");
     let app = j.h.state();

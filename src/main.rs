@@ -20,6 +20,7 @@ mod print_html;
 mod prompts;
 mod recovery_code;
 mod rotunda;
+mod rotunda_enroll;
 mod rotunda_unlock;
 mod story;
 mod theme;
@@ -53,7 +54,8 @@ use io::{
     save_vault,
 };
 use money::{format_money, format_money_input, parse_dollars_to_cents};
-use rotunda_unlock::RotundaUnlock;
+use rotunda_enroll::{Enrollment, LayoutBudget};
+use rotunda_unlock::{forget_typed_recovery_code, RotundaUnlock};
 use theme::{
     app_icon, balance_color, configure_style, wallet_card_chrome, WALLET_CARD_HEIGHT,
     WALLET_PICKER_WIDTH,
@@ -268,6 +270,16 @@ pub(crate) enum LockMode {
     RotundaUnlock,
     /// Version 4 vault: type the Recovery Code instead.
     RotundaRecovery,
+    /// No vault yet: offer to set up a version 4 one.
+    RotundaSetup,
+    /// A new layout is on screen to be learned.
+    RotundaReveal,
+    /// The new layout is entered from memory.
+    RotundaConfirm,
+    /// A new Recovery Code is on screen to be printed.
+    RecoveryShow,
+    /// The new Recovery Code is typed back.
+    RecoveryConfirm,
     MigrateReveal,
     MigrateConfirm,
     ChangeReveal,
@@ -320,6 +332,13 @@ pub(crate) struct CofferlyApp {
     /// Goes up whenever a version 4 unlock screen is left; results from an older epoch are
     /// dropped.
     unlock_epoch: u64,
+    /// A layout or Recovery Code being set up; drives the lock screen while `Some`.
+    enrollment: Option<Enrollment>,
+    layout_budget: LayoutBudget,
+    /// Key derivation cost measured for this computer, once per run.
+    calibration: Option<kdf::Calibration>,
+    /// The window was asked to close during a save and closes when it ends.
+    close_deferred: bool,
     story_icon_textures: HashMap<&'static str, egui::TextureHandle>,
     parent_unlocked: bool,
     save_enabled: bool,
@@ -361,8 +380,11 @@ enum BackgroundCryptoResult {
     Unlock(Result<(AppData, SessionCrypto), String>),
     V4Unlock {
         epoch: u64,
-        outcome: Result<(AppData, VaultSession), envelope_v4::VaultError>,
+        kind: envelope_v4::SlotKind,
+        outcome: Result<(AppData, envelope_v4::V4Session), envelope_v4::VaultError>,
     },
+    Calibrated(Result<kdf::Calibration, kdf::KdfError>),
+    EnrollmentWrite(Result<rotunda_enroll::WrittenVault, io::V4WriteError>),
     RestoreDecrypt(Result<(AppData, SessionCrypto), String>),
     StorySetup {
         lock_mode: LockMode,
@@ -532,6 +554,12 @@ impl CofferlyApp {
                     ),
                 )
             }
+        } else if rotunda_enroll::experimental_rotunda_enabled() {
+            (
+                true,
+                LockMode::RotundaSetup,
+                Status::info("Set up Cofferly to get started."),
+            )
         } else {
             (
                 true,
@@ -587,6 +615,10 @@ impl CofferlyApp {
                 .unwrap_or_else(|_| story::CATALOG.iter().map(|(id, _)| *id).collect()),
             rotunda,
             unlock_epoch: 0,
+            enrollment: None,
+            layout_budget: LayoutBudget::default(),
+            calibration: None,
+            close_deferred: false,
             story_icon_textures,
             parent_unlocked: false,
             save_enabled,
@@ -624,6 +656,17 @@ impl CofferlyApp {
 
     fn set_status_err(&mut self, text: impl Into<String>) {
         self.status = Status::error(text);
+    }
+
+    /// A success message, followed by the outcome of posting allowances if there was one.
+    fn set_status_with_allowance(&mut self, text: &str, allowance: Option<&Status>) {
+        self.status = match allowance {
+            None => Status::success(text),
+            Some(status) => Status {
+                text: format!("{text} {}", status.text),
+                severity: status.severity,
+            },
+        };
     }
 
     fn invalidate_ledger_cache(&mut self) {
@@ -903,15 +946,7 @@ impl CofferlyApp {
                 "Coffer Story unlocked."
             };
             let allowance = self.post_due_allowances(today);
-            match &allowance {
-                None => self.set_status_ok(unlocked),
-                Some(status) => {
-                    self.status = Status {
-                        text: format!("{unlocked} {}", status.text),
-                        severity: status.severity,
-                    }
-                }
-            }
+            self.set_status_with_allowance(unlocked, allowance.as_ref());
             allowance
         }
     }
@@ -1017,8 +1052,14 @@ impl CofferlyApp {
                             self.register_unlock_failure(&err);
                         }
                     },
-                    BackgroundCryptoResult::V4Unlock { epoch, outcome } => {
-                        self.apply_v4_unlock(epoch, outcome)
+                    BackgroundCryptoResult::V4Unlock {
+                        epoch,
+                        kind,
+                        outcome,
+                    } => self.apply_v4_unlock(epoch, kind, outcome),
+                    BackgroundCryptoResult::Calibrated(outcome) => self.apply_calibration(outcome),
+                    BackgroundCryptoResult::EnrollmentWrite(outcome) => {
+                        self.apply_enrollment_write(outcome)
                     }
                     BackgroundCryptoResult::RestoreDecrypt(outcome) => {
                         self.apply_restore_decrypt(outcome)
@@ -1038,6 +1079,7 @@ impl CofferlyApp {
                         }
                     }
                 }
+                forget_typed_recovery_code(ctx);
                 ctx.request_repaint();
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1062,6 +1104,7 @@ impl CofferlyApp {
             self.draft = session.stashed_draft;
         }
         self.clear_pin_digits();
+        self.end_enrollment();
         self.leave_rotunda_screen();
         self.cleanup_temp_artifacts();
         self.set_status_info("Locked. Unlock parent mode to make changes.");
@@ -1082,7 +1125,7 @@ impl CofferlyApp {
     }
 
     fn auto_lock_if_idle(&mut self, ctx: &egui::Context) {
-        if !self.parent_unlocked {
+        if !self.parent_unlocked && !self.idle_enrollment_holds_open_vault() {
             return;
         }
 
@@ -1232,23 +1275,32 @@ impl CofferlyApp {
         let html = format!(
             "<!doctype html><meta charset=\"utf-8\"><title>Cofferly recovery card</title><h1>Cofferly recovery card</h1><p>This six-object Coffer Story unlocks your encrypted ledger. Store this card away from the computer and children. Without it, recovery is impossible.</p><ol>{items}</ol>"
         );
+        self.open_recovery_card(&html);
+    }
+
+    /// Writes a recovery card to a private temp file and opens it for printing. The file is
+    /// tracked, so it is deleted on lock and exit. Returns its path if it was opened.
+    fn open_recovery_card(&mut self, html: &str) -> Option<PathBuf> {
         let path = match reserve_private_temp_path("recovery-card", "html") {
             Ok(path) => path,
             Err(err) => {
                 self.set_status_err(format!("Could not create recovery card: {err}"));
-                return;
+                return None;
             }
         };
         match std::fs::write(&path, html)
-            .and_then(|_| opener::open(&path).map_err(std::io::Error::other))
+            .map_err(|err| err.to_string())
+            .and_then(|()| app_export::try_open_export_path(&path))
         {
             Ok(()) => {
-                self.track_temp_artifact(path);
+                self.track_temp_artifact(path.clone());
                 self.set_status_ok("Opened recovery card. Store the printed copy safely.");
+                Some(path)
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&path);
                 self.set_status_err(format!("Could not create recovery card: {err}"));
+                None
             }
         }
     }
@@ -2484,7 +2536,7 @@ impl CofferlyApp {
                 || (self.raw_bytes.is_none()
                     && matches!(
                         self.lock_mode,
-                        LockMode::SetupReveal | LockMode::SetupConfirm
+                        LockMode::SetupReveal | LockMode::SetupConfirm | LockMode::RotundaSetup
                     )))
     }
 
@@ -2606,15 +2658,7 @@ impl CofferlyApp {
                     wallet_count_label(count),
                     restore.file_name
                 );
-                match allowance {
-                    Some(status) => {
-                        self.status = Status {
-                            text: format!("{restored} {}", status.text),
-                            severity: status.severity,
-                        }
-                    }
-                    None => self.set_status_ok(restored),
-                }
+                self.set_status_with_allowance(&restored, allowance.as_ref());
             }
             Err(err) => {
                 self.lock_mode = restore.return_mode;
@@ -2724,6 +2768,7 @@ impl eframe::App for CofferlyApp {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.cloak_while_hidden(ctx);
+        self.defer_close_while_saving(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

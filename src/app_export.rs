@@ -11,7 +11,7 @@ use crate::print_html::{
 
 use super::*;
 
-fn try_open_export_path(path: &Path) -> Result<(), String> {
+pub(crate) fn try_open_export_path(path: &Path) -> Result<(), String> {
     #[cfg(test)]
     {
         let _ = path;
