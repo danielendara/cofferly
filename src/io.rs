@@ -126,7 +126,7 @@ pub fn write_backup(dest: &Path, vault_bytes: &[u8], replace_existing: bool) -> 
     }
 }
 
-/// Read a chosen backup and check it is an encrypted Coffer Story vault.
+/// Read a chosen backup and check it is an encrypted vault from Coffer Story or later.
 /// Nothing is written.
 pub fn read_backup(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = load_raw(path)?.ok_or_else(|| format!("{} was not found", path.display()))?;
@@ -136,7 +136,10 @@ pub fn read_backup(path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
-    if bytes.first() != Some(&crate::crypto::STORY_VERSION) {
+    if !matches!(
+        bytes.first().copied(),
+        Some(crate::crypto::STORY_VERSION | crate::crypto::VAULT_V4_VERSION)
+    ) {
         return Err(
             "This backup is from before Coffer Story. Unlock it with its legacy PIN on the PC it came from, then make a new backup. Nothing on this PC was changed"
                 .to_owned(),
@@ -478,6 +481,50 @@ mod tests {
         fs::write(&legacy, bytes).unwrap();
 
         assert!(read_backup(&legacy).unwrap_err().contains("legacy PIN"));
+    }
+
+    #[test]
+    fn br_03_legacy_backup_rejection_message_is_unchanged() {
+        let dir = tempdir().unwrap();
+        let legacy = dir.path().join("legacy.cofferly");
+        fs::write(&legacy, [crate::crypto::LEGACY_PIN_VERSION; 300]).unwrap();
+
+        assert_eq!(
+            read_backup(&legacy).unwrap_err(),
+            "This backup is from before Coffer Story. Unlock it with its legacy PIN on the PC it came from, then make a new backup. Nothing on this PC was changed"
+        );
+    }
+
+    #[test]
+    fn br_04_v4_vault_backs_up_reads_back_and_restores_byte_for_byte() {
+        use crate::envelope_v4::tests::{TEST_KDF, TEST_RECOVERY, TEST_ROTUNDA};
+        use crate::envelope_v4::V4Session;
+        use crate::recovery_code::RecoveryCode;
+
+        let code = RecoveryCode::parse(TEST_RECOVERY).unwrap();
+        let vault = V4Session::create(TEST_ROTUNDA, &code, TEST_KDF)
+            .unwrap()
+            .seal(&serde_json::to_vec(&default_app_data()).unwrap())
+            .unwrap();
+        assert!(crate::crypto::is_current_format(&vault));
+
+        let dir = tempdir().unwrap();
+        let backup = dir.path().join("backup.cofferly");
+        write_backup(&backup, &vault, false).unwrap();
+        let bytes = read_backup(&backup).unwrap();
+        assert_eq!(bytes, vault);
+
+        let current_path = dir.path().join(DATA_FILE_NAME);
+        assert_eq!(restore_vault(&current_path, &bytes, "test").unwrap(), None);
+        let restored = load_raw(&current_path).unwrap().unwrap();
+        let (plain, _) = V4Session::open_with_recovery_code(&restored, TEST_RECOVERY).unwrap();
+        assert!(serde_json::from_slice::<AppData>(&plain).is_ok());
+
+        // The story unlock path has no way to open it, and says so instead of misreading it.
+        assert!(matches!(
+            decrypt_app_data(&restored, TEST_ROTUNDA),
+            Err(DecryptAppDataError::Decrypt(_))
+        ));
     }
 
     #[test]

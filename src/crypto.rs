@@ -6,17 +6,46 @@ use chacha20poly1305::{
 use rand::{rngs::SysRng, TryRng};
 use zeroize::Zeroizing;
 
-/// Envelope format: `[version][salt 16][wrap_nonce 24][wrapped_key][payload_nonce 24][ciphertext]`.
+/// Version 2 and 3 envelope format: `[version][salt 16][wrap_nonce 24][wrapped_key][payload_nonce 24][ciphertext]`.
 /// The credential-derived key only wraps a random data key; the ledger is encrypted with that
 /// data key so saves after unlock do not re-run Argon2id.
+/// Version 4 has its own layout and session type in `envelope_v4`.
 pub const LEGACY_PIN_VERSION: u8 = 2;
 pub const STORY_VERSION: u8 = 3;
+pub const VAULT_V4_VERSION: u8 = 4;
 
-const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 24;
-const KEY_LEN: usize = 32;
+pub(crate) const SALT_LEN: usize = 16;
+pub(crate) const NONCE_LEN: usize = 24;
+pub(crate) const KEY_LEN: usize = 32;
 /// XChaCha20-Poly1305 ciphertext overhead for a 32-byte key.
-const WRAPPED_KEY_LEN: usize = KEY_LEN + 16;
+pub(crate) const WRAPPED_KEY_LEN: usize = KEY_LEN + 16;
+
+/// Argon2id cost parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KdfParams {
+    pub m_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+/// Fixed by the version 2 and 3 formats, which do not store their parameters:
+/// 64 MiB memory, 3 iterations, 1 parallelism.
+const STORY_KDF: KdfParams = KdfParams {
+    m_kib: 64 * 1024,
+    t_cost: 3,
+    p_cost: 1,
+};
+
+#[cfg(test)]
+thread_local! {
+    static KDF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Argon2id runs started on the calling thread so far.
+#[cfg(test)]
+pub(crate) fn kdf_calls() -> usize {
+    KDF_CALLS.get()
+}
 
 /// Cached per unlock so saves avoid Argon2id. Dropped on lock / wrong credential.
 #[derive(Debug)]
@@ -35,19 +64,20 @@ struct EnvelopeHeader {
 }
 
 /// Derives a 32-byte key from the credential using Argon2id.
-/// The salt must be unique per file (stored alongside the ciphertext).
+/// The salt must be unique per file or key slot (stored alongside the ciphertext).
 /// The returned key is zeroized when dropped so it does not linger in memory.
-fn derive_key(secret: &str, salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
-    if salt.len() != SALT_LEN {
-        return Err("invalid salt length".to_string());
-    }
-
-    // Reasonable parameters for a desktop app:
-    // 64 MiB memory, 3 iterations, 1 parallelism.
-    let params =
-        Params::new(64 * 1024, 3, 1, Some(KEY_LEN)).map_err(|e| format!("argon2 params: {e}"))?;
+pub(crate) fn derive_key(
+    secret: &str,
+    salt: &[u8; SALT_LEN],
+    kdf: KdfParams,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
+    let params = Params::new(kdf.m_kib, kdf.t_cost, kdf.p_cost, Some(KEY_LEN))
+        .map_err(|e| format!("argon2 params: {e}"))?;
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+
+    #[cfg(test)]
+    KDF_CALLS.set(KDF_CALLS.get() + 1);
 
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     argon2
@@ -57,7 +87,7 @@ fn derive_key(secret: &str, salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>, Str
     Ok(key)
 }
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     let mut rng = SysRng;
     let mut bytes = [0u8; N];
     rng.try_fill_bytes(&mut bytes)
@@ -118,7 +148,7 @@ fn unwrap_data_key(
 
 fn build_envelope_header(secret: &str, data_key: &[u8; KEY_LEN]) -> Result<EnvelopeHeader, String> {
     let salt = random_bytes::<SALT_LEN>()?;
-    let pin_key = derive_key(secret, &salt)?;
+    let pin_key = derive_key(secret, &salt, STORY_KDF)?;
     let (wrap_nonce, wrapped_key) = wrap_data_key(&pin_key, data_key)?;
     Ok(EnvelopeHeader {
         salt,
@@ -184,19 +214,25 @@ pub fn encrypt(
         .encrypt_payload(plaintext)
 }
 
-/// True when the bytes begin with the current encrypted-file version.
+/// True when the bytes begin with a supported encrypted-file version.
 pub fn is_current_format(data: &[u8]) -> bool {
     matches!(
         data.first().copied(),
-        Some(LEGACY_PIN_VERSION | STORY_VERSION)
+        Some(LEGACY_PIN_VERSION | STORY_VERSION | VAULT_V4_VERSION)
     )
 }
 
-/// Decrypts a current-format blob and returns the plaintext plus a session ready
+/// Decrypts a version 2 or 3 blob and returns the plaintext plus a session ready
 /// for subsequent saves without re-running Argon2id (except when the credential is rewrapped).
+///
+/// Version 4 blobs are refused: they are opened through a chosen key slot with
+/// `envelope_v4::V4Session::open`.
 pub fn decrypt(encrypted: &[u8], pin: &str) -> Result<(Zeroizing<Vec<u8>>, SessionCrypto), String> {
     if !is_current_format(encrypted) {
         return Err("unsupported or corrupted data format".to_string());
+    }
+    if encrypted[0] == VAULT_V4_VERSION {
+        return Err("version 4 vaults are opened through a key slot".to_string());
     }
     let min_len = 1 + SALT_LEN + NONCE_LEN + WRAPPED_KEY_LEN + NONCE_LEN;
     if encrypted.len() < min_len {
@@ -227,7 +263,7 @@ pub fn decrypt(encrypted: &[u8], pin: &str) -> Result<(Zeroizing<Vec<u8>>, Sessi
 
     let ciphertext = &encrypted[offset..];
 
-    let pin_key = derive_key(pin, &salt)?;
+    let pin_key = derive_key(pin, &salt, STORY_KDF)?;
     let data_key = unwrap_data_key(&pin_key, &wrap_nonce, &wrapped_key)?;
     let plaintext = decrypt_with_key(&data_key, &payload_nonce, ciphertext)?;
 
@@ -396,5 +432,55 @@ mod tests {
         let header_len = 1 + SALT_LEN + NONCE_LEN + WRAPPED_KEY_LEN;
         assert_eq!(header_len, 89);
         assert_eq!(&resaved[..header_len], &vault[..header_len]);
+    }
+
+    /// A version 4 vault written by this code on 2026-12-21 from fixed test credentials.
+    /// It plays the same part as the version 3 blob above, and the same rule applies: if
+    /// this test fails, do not regenerate the blob, add a new format version.
+    const GOLDEN_V4_VAULT_HEX: &str = "\
+         04434f464645524c59ed00003392a3603ca4e9816411e80dd4f92d5502010104\
+         01000001000300000001000000f5fbf7f21ed76a908981969d24d6048f86ae2c\
+         d17ef5c19d1d01b31feb52ec9ca548e5e54b8b80cdb72b483d7dcf9f1142938f\
+         2e9ab17c641917e2336379d5b6fe0034e74998661d6b237d049056247c1e4a74\
+         acce219bc302011001000001000300000001000000bb1a95f1f95f1ef9b5e60a\
+         9072a89b42db24d70e7294a1d8fba2b256d47d74b2a369854d28758074ed5558\
+         0da1d523b8093c2004ad7d1dbc7385bfc4f33a0d80170941cdebb7c52ac3c63f\
+         48522dc0aacdcfbffac72495980127c7d97144bfc80c9ab5376e80325346a75f\
+         2c3a40632654837344860e3afa29a1f8d350498639a169f07d4916cdcb42c10d\
+         2e57b753813390a9a6112b088b";
+    const GOLDEN_V4_ROTUNDA: &str = "coffer-rotunda-v1:4:03=fox;11=lantern;20=acorn;35=map";
+    const GOLDEN_V4_RECOVERY_CODE: &str = "00041-06105-0R3GG-28A1C-60T3G-F6";
+    const GOLDEN_V4_PLAINTEXT: &[u8] = b"cofferly golden vault v4";
+
+    #[test]
+    fn golden_v4_vault_written_by_an_earlier_build_still_opens() {
+        use crate::envelope_v4::{SlotKind, V4Session};
+
+        let vault = bytes_from_hex(GOLDEN_V4_VAULT_HEX);
+        assert_eq!(vault[0], VAULT_V4_VERSION);
+
+        let (plaintext, session) =
+            V4Session::open(&vault, SlotKind::Rotunda, GOLDEN_V4_ROTUNDA).unwrap();
+        assert_eq!(plaintext.as_slice(), GOLDEN_V4_PLAINTEXT);
+        let (plaintext, _) =
+            V4Session::open_with_recovery_code(&vault, GOLDEN_V4_RECOVERY_CODE).unwrap();
+        assert_eq!(plaintext.as_slice(), GOLDEN_V4_PLAINTEXT);
+
+        // A save keeps the whole header, including both slots.
+        let resaved = session.seal(GOLDEN_V4_PLAINTEXT).unwrap();
+        assert_eq!(resaved.len(), vault.len());
+        assert_eq!(resaved[..237], vault[..237]);
+    }
+
+    #[test]
+    fn v4_vault_is_refused_by_the_story_decrypt_without_a_kdf_run() {
+        let vault = bytes_from_hex(GOLDEN_V4_VAULT_HEX);
+        assert!(is_current_format(&vault));
+        let before = kdf_calls();
+        for len in 1..=vault.len() {
+            let err = decrypt(&vault[..len], GOLDEN_V4_ROTUNDA).unwrap_err();
+            assert!(err.contains("version 4"), "{len} bytes: {err}");
+        }
+        assert_eq!(kdf_calls(), before);
     }
 }
