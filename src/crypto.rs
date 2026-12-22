@@ -185,6 +185,14 @@ impl SessionCrypto {
     }
 }
 
+#[cfg(test)]
+impl SessionCrypto {
+    /// Whether this session's data key decrypts the contents of a version 4 `vault`.
+    pub(crate) fn opens_v4_payload(&self, vault: &[u8]) -> bool {
+        V4Session::data_key_opens(&self.data_key, vault)
+    }
+}
+
 /// Encrypts the plaintext using the current envelope format.
 ///
 /// When `session` already holds a key for the current credential, only a fresh

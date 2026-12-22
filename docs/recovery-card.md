@@ -16,7 +16,7 @@ Fill in the section for the kind of vault you have.
 | Computer / household | ________________ |
 | App | Cofferly |
 
-### Coffer Rotunda vaults (experimental): Recovery Code
+### Coffer Rotunda vaults: Recovery Code
 
 Cofferly can print this card for you during setup, or write down the code it shows:
 
@@ -25,6 +25,7 @@ Cofferly can print this card for you during setup, or write down the code it sho
 - The card carries **only the Recovery Code**. Never write your Rotunda layout on it. Cofferly does not print or export the layout.
 - The code opens the vault if you forget the layout. Cofferly then asks you to learn a new layout before parent mode opens. The code on this card keeps working.
 - Letter case, spaces and hyphens do not matter when you type the code.
+- If you upgraded from a Coffer Story, keep that card as well for as long as you keep older backups.
 - If you issue a new Recovery Code in Settings, fill out a **new** card and destroy the old one.
 
 ### Coffer Story vaults: my six objects (in order)

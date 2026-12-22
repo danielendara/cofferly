@@ -4,6 +4,10 @@
 
 ### Features
 
+- New vaults use the Coffer Rotunda: a layout of four objects to remember and a printed Recovery Code.
+- Existing Coffer Story vaults can be upgraded to the Coffer Rotunda from a dismissible card or **Settings → Coffer Story → Upgrade…**. A legacy PIN unlock now leads to the Rotunda instead of a Coffer Story. The old vault is kept as `vault.pre-v4-<YYYYMMDD-HHMMSS>.cofferly` until you remove it in Settings, and an upgrade that fails or is cancelled leaves the vault as it was. (#332)
+- Backups of Rotunda vaults can be restored with their layout or Recovery Code; Coffer Story backups still restore. (#332)
+- Only one running copy of Cofferly can change the vault, and a vault changed by another program is not saved over. (#332)
 - Printed ledgers say the date they were printed (`Printed MM/DD/YYYY` under each child's balance) and the page title includes it, so saved copies get distinct names. (#227)
 
 ### Fixes
@@ -23,6 +27,7 @@
 
 ### Accessibility
 
+- Name each digit field on the Legacy PIN screen for screen readers. (#332)
 - Name the savings goal progress bar for screen readers (child, amount saved, goal, and amount to go). (#218)
 
 ### UX

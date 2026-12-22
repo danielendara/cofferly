@@ -85,8 +85,11 @@ fn type_into(harness: &mut AppHarness, role: Role, label: &str, text: &str) {
     harness.step();
 }
 
-/// Completes first-run Coffer Story setup; returns the generated story.
+/// Creates a Coffer Story vault through the app's own screens; returns the generated story.
+/// A first run sets up a Rotunda vault, so this starts at the story screen by hand.
 fn first_run_setup(harness: &mut AppHarness) -> [&'static str; story::STORY_LENGTH] {
+    harness.state_mut().lock_mode = LockMode::SetupReveal;
+    harness.run();
     assert!(has_label(harness, "Your new Coffer Story"));
     let story = harness.state().pending_story.expect("generated story");
     click(harness, "I wrote it down — continue");

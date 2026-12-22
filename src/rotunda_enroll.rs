@@ -1,30 +1,28 @@
-//! Setting up a Rotunda layout and a Recovery Code: first-run enrollment, a new layout after
-//! a Recovery Code unlock, and a replacement Recovery Code. `views.rs` draws the steps.
+//! Setting up a Rotunda layout and a Recovery Code: first-run enrollment, moving an older
+//! vault to the Rotunda, a new layout after a Recovery Code unlock, and a replacement
+//! Recovery Code. `views.rs` draws the steps.
 //!
 //! Nothing is written to the vault until every step has been confirmed. The layout is only
 //! ever shown on screen; the printed card carries the Recovery Code and nothing else.
 
+use chrono::Local;
 use eframe::egui;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
-use crate::crypto::VaultSession;
+use crate::crypto::{VaultSession, LEGACY_PIN_VERSION};
 use crate::data::AppData;
-use crate::envelope_v4::{V4Session, VaultError};
-use crate::io::{self, V4WriteError};
+use crate::envelope_v4::V4Session;
+use crate::io::{self, VaultWriteError};
 use crate::kdf::{self, Calibration, KdfError, KdfParams};
 use crate::recovery_code::RecoveryCode;
 use crate::rotunda::{self, Layout, K_DEFAULT, MAX_ENROLLMENT_CANDIDATES};
 use crate::rotunda_unlock::{FocusTarget, RotundaUnlock};
-use crate::{BackgroundCryptoResult, CofferlyApp, LockMode};
+use crate::{BackgroundCryptoResult, CofferlyApp, LockMode, AUTO_LOCK_AFTER};
 
 const NO_LAYOUTS_LEFT: &str =
     "You have seen every layout on offer. Close and reopen Cofferly to start again.";
-
-/// Whether a first run sets up a version 4 vault. Off unless asked for.
-pub(crate) fn experimental_rotunda_enabled() -> bool {
-    std::env::var_os("COFFERLY_EXPERIMENTAL_ROTUNDA").is_some_and(|value| value == "1")
-}
 
 /// Counts the layouts shown since the last completed enrollment. The app owns it, so leaving
 /// an enrollment does not start the count again.
@@ -60,6 +58,13 @@ enum Purpose {
         code: RecoveryCode,
         kdf: KdfParams,
     },
+    /// Moving the open version 2 or 3 vault to the Rotunda. That vault stays in the app, and
+    /// on disk, until the new one has been written.
+    Migrate {
+        layout: Layout,
+        code: RecoveryCode,
+        kdf: KdfParams,
+    },
     /// Opened with the Recovery Code: the vault stays locked until a new layout is saved.
     Rewrap {
         layout: Layout,
@@ -77,28 +82,34 @@ pub(crate) struct Enrollment {
     pub(crate) acknowledged: bool,
     /// Recovery cards printed so far.
     cards: Vec<PathBuf>,
-    /// The unlock screen this enrollment replaced; `None` on a first run.
+    /// The unlock screen this enrollment replaced; `None` unless the vault is version 4.
     previous_screen: Option<RotundaUnlock>,
 }
 
 impl Enrollment {
     pub(crate) fn layout(&self) -> Option<&Layout> {
         match &self.purpose {
-            Purpose::Create { layout, .. } | Purpose::Rewrap { layout, .. } => Some(layout),
+            Purpose::Create { layout, .. }
+            | Purpose::Migrate { layout, .. }
+            | Purpose::Rewrap { layout, .. } => Some(layout),
             Purpose::Reissue { .. } => None,
         }
     }
 
     fn layout_mut(&mut self) -> Option<&mut Layout> {
         match &mut self.purpose {
-            Purpose::Create { layout, .. } | Purpose::Rewrap { layout, .. } => Some(layout),
+            Purpose::Create { layout, .. }
+            | Purpose::Migrate { layout, .. }
+            | Purpose::Rewrap { layout, .. } => Some(layout),
             Purpose::Reissue { .. } => None,
         }
     }
 
     pub(crate) fn code(&self) -> Option<&RecoveryCode> {
         match &self.purpose {
-            Purpose::Create { code, .. } | Purpose::Reissue { code } => Some(code),
+            Purpose::Create { code, .. }
+            | Purpose::Migrate { code, .. }
+            | Purpose::Reissue { code } => Some(code),
             Purpose::Rewrap { .. } => None,
         }
     }
@@ -120,6 +131,13 @@ pub(crate) enum EnrollmentWrite {
         code: RecoveryCode,
         kdf: KdfParams,
     },
+    Migrate {
+        layout: Zeroizing<String>,
+        code: RecoveryCode,
+        kdf: KdfParams,
+        /// Local time, for the name of the copy that is kept.
+        stamp: String,
+    },
     Rewrap {
         layout: Zeroizing<String>,
         session: Box<V4Session>,
@@ -131,26 +149,47 @@ pub(crate) enum EnrollmentWrite {
 }
 
 impl EnrollmentWrite {
-    fn session(self) -> Result<V4Session, VaultError> {
-        match self {
-            Self::Create { layout, code, kdf } => V4Session::create(&layout, &code, kdf),
-            Self::Rewrap { layout, session } => session.rewrap_rotunda(&layout),
-            Self::Reissue { code, session } => session.rewrap_recovery(&code),
-        }
-    }
-
-    /// Writes the vault only if the file still holds `expected`. On any error it is untouched.
+    /// Writes the vault only if the file still holds `expected`.
     pub(crate) fn run(
         self,
         path: &Path,
         expected: Option<&[u8]>,
         data: &AppData,
-    ) -> Result<WrittenVault, V4WriteError> {
-        let session = self.session().map_err(|err| err.to_string())?;
-        let bytes = io::write_v4_if_unchanged(path, expected, data, &session)?;
+    ) -> Result<WrittenVault, VaultWriteError> {
+        // The slow key work comes first, so little time passes between looking at the file
+        // and replacing it.
+        let mut stamp = None;
+        let session = match self {
+            Self::Create { layout, code, kdf } => V4Session::create(&layout, &code, kdf),
+            Self::Migrate {
+                layout,
+                code,
+                kdf,
+                stamp: local_time,
+            } => {
+                stamp = Some(local_time);
+                V4Session::create(&layout, &code, kdf)
+            }
+            Self::Rewrap { layout, session } => session.rewrap_rotunda(&layout),
+            Self::Reissue { code, session } => session.rewrap_recovery(&code),
+        }
+        .map_err(|err| err.to_string())?;
+
+        let (bytes, kept) = match stamp {
+            Some(stamp) => {
+                let old = expected.ok_or_else(|| "there is no vault to upgrade".to_owned())?;
+                let migrated = io::migrate_to_v4(path, old, data, &session, &stamp)?;
+                (migrated.bytes, Some(migrated.kept))
+            }
+            None => {
+                let bytes = io::write_v4_if_unchanged(path, expected, data, &session)?;
+                (bytes, None)
+            }
+        };
         Ok(WrittenVault {
             session: Box::new(session),
             bytes,
+            kept,
         })
     }
 }
@@ -158,6 +197,8 @@ impl EnrollmentWrite {
 pub(crate) struct WrittenVault {
     pub(crate) session: Box<V4Session>,
     pub(crate) bytes: Vec<u8>,
+    /// The copy of the older vault, after a migration.
+    pub(crate) kept: Option<PathBuf>,
 }
 
 /// The printed card. It names no part of the layout, which has no way in: the only input is
@@ -171,9 +212,38 @@ fn recovery_code_card_html(code: &RecoveryCode) -> Zeroizing<String> {
 }
 
 impl CofferlyApp {
-    /// First run: measures this computer once, then shows the first layout.
+    /// Whether parent mode is open on a vault that can move to the Rotunda.
+    pub(crate) fn can_upgrade(&self) -> bool {
+        self.save_enabled
+            && self.parent_unlocked
+            && matches!(self.session, Some(VaultSession::Story(_)))
+    }
+
+    /// "Upgrade now" and Settings → "Upgrade…". Only opens the first screen: the vault file
+    /// does not change before both new keys have been confirmed.
+    pub(crate) fn begin_upgrade(&mut self) {
+        if !self.can_change("Unlock parent mode before upgrading.") {
+            return;
+        }
+        if !self.can_upgrade() {
+            self.set_status_err("This vault cannot be upgraded.");
+            return;
+        }
+        self.parent_unlocked = false;
+        self.show_settings = false;
+        self.lock_mode = LockMode::UpgradeIntro;
+        self.set_status_info("Nothing changes until you confirm your new layout and code.");
+    }
+
+    /// First run or an upgrade: measures this computer once, then shows the first layout.
     pub(crate) fn start_rotunda_setup(&mut self) {
-        if self.unlocking || !self.save_enabled || self.lock_mode != LockMode::RotundaSetup {
+        if self.unlocking
+            || !self.save_enabled
+            || !matches!(
+                self.lock_mode,
+                LockMode::RotundaSetup | LockMode::UpgradeIntro
+            )
+        {
             return;
         }
         if self.layout_budget.left() == 0 {
@@ -205,12 +275,14 @@ impl CofferlyApp {
     }
 
     fn begin_creation(&mut self, calibration: Calibration) {
+        let kdf = calibration.params;
+        let migrating = self.lock_mode == LockMode::UpgradeIntro;
         let started = RecoveryCode::generate().and_then(|code| {
             self.open_enrollment(K_DEFAULT, LockMode::RotundaReveal, |layout| {
-                Purpose::Create {
-                    layout,
-                    code,
-                    kdf: calibration.params,
+                if migrating {
+                    Purpose::Migrate { layout, code, kdf }
+                } else {
+                    Purpose::Create { layout, code, kdf }
                 }
             })
         });
@@ -420,6 +492,15 @@ impl CofferlyApp {
                 },
                 self.data.clone(),
             ),
+            Purpose::Migrate { layout, code, kdf } => (
+                EnrollmentWrite::Migrate {
+                    layout: layout.canonical()?,
+                    code: code.clone(),
+                    kdf: *kdf,
+                    stamp: Local::now().format("%Y%m%d-%H%M%S").to_string(),
+                },
+                self.data.clone(),
+            ),
             Purpose::Rewrap {
                 layout,
                 data,
@@ -469,17 +550,27 @@ impl CofferlyApp {
         });
     }
 
-    pub(crate) fn apply_enrollment_write(&mut self, outcome: Result<WrittenVault, V4WriteError>) {
+    pub(crate) fn apply_enrollment_write(
+        &mut self,
+        outcome: Result<WrittenVault, VaultWriteError>,
+    ) {
         let written = match outcome {
             Ok(written) => written,
-            Err(V4WriteError::Changed) => {
+            Err(VaultWriteError::Changed) => {
                 self.lock_parent();
                 self.set_status_err(
                     "The vault file changed on disk, so nothing was saved. Close and reopen Cofferly, then try again.",
                 );
                 return;
             }
-            Err(V4WriteError::Failed(err)) => {
+            Err(VaultWriteError::NotRestored(err)) => {
+                self.lock_parent();
+                self.set_status_err(format!(
+                    "Could not save: {err}. Close Cofferly before doing anything else with the vault file."
+                ));
+                return;
+            }
+            Err(VaultWriteError::Failed(err)) => {
                 // Everything confirmed so far is kept, so the last step can be repeated.
                 self.enter_enrollment_step(self.lock_mode);
                 self.set_status_err(format!(
@@ -491,6 +582,7 @@ impl CofferlyApp {
         let Some(enrollment) = self.enrollment.take() else {
             return;
         };
+        let idle_for = self.last_interaction.elapsed();
         self.raw_bytes = Some(written.bytes);
         self.enter_enrollment_step(LockMode::RotundaUnlock);
         match enrollment.purpose {
@@ -499,6 +591,31 @@ impl CofferlyApp {
                 let allowance = self.apply_unlock(self.data.clone(), *written.session);
                 self.set_status_with_allowance(
                     "Cofferly is set up. Parent mode unlocked.",
+                    allowance.as_ref(),
+                );
+            }
+            Purpose::Migrate { .. } => {
+                self.layout_budget = LayoutBudget::default();
+                self.data.parent_pin.clear();
+                self.last_backup_predates_credential = self.last_backup.is_some();
+                self.last_backup_predates_story = false;
+                self.removable_pre_v4_copies.clear();
+                let allowance = self.apply_unlock(self.data.clone(), *written.session);
+                let kept = written
+                    .kept
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|name| {
+                        format!(
+                            " The vault from before is kept as {}.",
+                            name.to_string_lossy()
+                        )
+                    })
+                    .unwrap_or_default();
+                self.set_status_with_allowance(
+                    &format!(
+                        "Upgraded to the Coffer Rotunda.{kept} Make a fresh backup in Settings → Backup."
+                    ),
                     allowance.as_ref(),
                 );
             }
@@ -521,23 +638,58 @@ impl CofferlyApp {
                 );
             }
         }
+        self.lock_if_save_outlasted_auto_lock(idle_for);
     }
 
-    /// Leaves the enrollment with the vault as it was. After a Recovery Code unlock that means
-    /// locked; from Settings it means back to parent mode.
+    /// Auto-lock waits for a save. If its time came meanwhile, it applies now, although
+    /// opening the saved vault counted as activity.
+    fn lock_if_save_outlasted_auto_lock(&mut self, idle_for: Duration) {
+        if idle_for >= AUTO_LOCK_AFTER {
+            self.lock_parent();
+            self.set_status_info("Your new key was saved. Locked automatically after inactivity.");
+        }
+    }
+
+    /// Whether leaving the upgrade goes back to the PIN screen: a version 2 vault is only
+    /// opened to be moved.
+    pub(crate) fn upgrading_from_pin(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(VaultSession::is_legacy_pin)
+    }
+
+    /// Leaves the enrollment with the vault as it was. After a Recovery Code unlock or a PIN
+    /// that means locked; from Settings or an upgrade it means back to parent mode.
     pub(crate) fn cancel_enrollment(&mut self) {
         if self.unlocking {
             return;
         }
+        let upgrade = self.lock_mode == LockMode::UpgradeIntro
+            || self
+                .enrollment
+                .as_ref()
+                .is_some_and(|e| matches!(e.purpose, Purpose::Migrate { .. }));
         let reissue = self
             .enrollment
             .as_ref()
             .is_some_and(|e| matches!(e.purpose, Purpose::Reissue { .. }));
         self.end_enrollment();
-        if reissue {
+        if upgrade && self.upgrading_from_pin() {
+            self.session = None;
+            self.clear_pin_digits();
+            self.lock_mode = LockMode::LegacyPin;
+            self.set_status_info("Migration cancelled. Enter the legacy PIN to unlock.");
+        } else if upgrade || reissue {
+            if upgrade {
+                self.lock_mode = LockMode::Story;
+            }
             self.parent_unlocked = true;
             self.touch_interaction();
-            self.set_status_info("Recovery Code unchanged.");
+            self.set_status_info(if upgrade {
+                "Upgrade cancelled. Your Coffer Story still opens this vault."
+            } else {
+                "Recovery Code unchanged."
+            });
         } else {
             self.set_status_info("Cancelled. Nothing was saved.");
         }
@@ -555,20 +707,51 @@ impl CofferlyApp {
             }
         }
         self.rotunda = enrollment.previous_screen;
-        self.lock_mode = if self.rotunda.is_some() {
-            LockMode::RotundaUnlock
-        } else {
-            LockMode::RotundaSetup
-        };
+        self.lock_mode = self.locked_screen();
     }
 
-    /// An enrollment that keeps the vault's key in memory while nothing is being written.
+    /// The first screen for the vault as it is now.
+    pub(crate) fn locked_screen(&self) -> LockMode {
+        if self.rotunda.is_some() {
+            return LockMode::RotundaUnlock;
+        }
+        match self.raw_bytes.as_deref().and_then(<[u8]>::first) {
+            Some(&LEGACY_PIN_VERSION) => LockMode::LegacyPin,
+            Some(_) => LockMode::Story,
+            None => LockMode::RotundaSetup,
+        }
+    }
+
+    /// An enrollment or upgrade that keeps the vault's key in memory while no work is running.
     pub(crate) fn idle_enrollment_holds_open_vault(&self) -> bool {
         !self.unlocking
-            && self
-                .enrollment
-                .as_ref()
-                .is_some_and(Enrollment::holds_open_vault)
+            && (self.lock_mode == LockMode::UpgradeIntro
+                || self
+                    .enrollment
+                    .as_ref()
+                    .is_some_and(Enrollment::holds_open_vault))
+    }
+
+    /// Settings → "Remove the pre-upgrade copy", after its confirmation.
+    pub(crate) fn remove_pre_v4_copies(&mut self) {
+        self.prompts.dismiss_remove_pre_v4();
+        if !self.can_change("Unlock parent mode before removing the pre-upgrade copy.") {
+            return;
+        }
+        let mut failure = None;
+        self.removable_pre_v4_copies
+            .retain(|path| match std::fs::remove_file(path) {
+                Ok(()) => false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    failure = Some(format!("Could not remove {}: {err}", path.display()));
+                    true
+                }
+            });
+        match failure {
+            Some(err) => self.set_status_err(err),
+            None => self.set_status_ok("Removed the pre-upgrade copy."),
+        }
     }
 
     /// Keeps the window open while an enrollment is being saved, then closes it.

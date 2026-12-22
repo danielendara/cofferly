@@ -20,13 +20,20 @@ CI runs [`cargo audit`](https://github.com/rustsec/rustsec) on every pull reques
 
 ## Security Scope
 
-Cofferly uses a generated six-object Coffer Story as both a family-use editing lock and the input for local data-file encryption. It should not be treated as absolute security.
+Cofferly uses a generated key as both a family-use editing lock and the input for local data-file encryption: a Coffer Rotunda layout with a printed Recovery Code for new and upgraded vaults, or a six-object Coffer Story for older ones. It should not be treated as absolute security.
 
 Private ledger data is stored locally on the user's machine.
 
 ### Data at rest
 
 Ledger data is encrypted at rest with XChaCha20-Poly1305 (authenticated encryption). The 32-byte key is derived from the canonical Coffer Story encoding using Argon2id (64 MiB memory, 3 iterations, 1 parallelism lane). The salt and nonce are random per file and stored alongside the ciphertext. Derived keys and plaintext serialization/decryption buffers are zeroized when dropped.
+
+Rotunda vaults encrypt the ledger with a random data key. The layout and the Recovery Code each unlock that key separately through Argon2id, with the cost stored in the file. Upgrading an older vault creates a fresh data key.
+
+### Upgrades, copies and file safety
+
+- An upgrade happens only when a parent asks for it and has confirmed both new keys. The old vault is kept as `vault.pre-v4-<timestamp>.cofferly` and still opens with the old Coffer Story or PIN until a parent removes it in Settings. Backups made earlier also keep the key they were made with.
+- One running copy of Cofferly holds `vault.cofferly.lock` and may write. Every write first checks that the vault on disk is the one that was read.
 
 ### Story guessing and cooldowns
 

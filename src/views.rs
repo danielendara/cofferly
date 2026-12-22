@@ -27,7 +27,8 @@ impl CofferlyApp {
             | LockMode::RotundaReveal
             | LockMode::RotundaConfirm
             | LockMode::RecoveryShow
-            | LockMode::RecoveryConfirm => {
+            | LockMode::RecoveryConfirm
+            | LockMode::UpgradeIntro => {
                 self.rotunda_lock_screen(ui);
                 return;
             }
@@ -153,6 +154,16 @@ impl CofferlyApp {
                                                 .interactive(pin_entry_enabled),
                                             );
 
+                                            response.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::Role::PasswordInput,
+                                                    pin_entry_enabled,
+                                                    format!(
+                                                        "PIN digit {} of {PIN_LENGTH}",
+                                                        index + 1
+                                                    ),
+                                                )
+                                            });
                                             if response.changed() {
                                                 self.normalize_pin_digit_input(index);
                                                 pin_changed = true;
@@ -265,7 +276,7 @@ impl CofferlyApp {
                             );
                             ui.label(
                                 egui::RichText::new(
-                                    "Legacy file? Enter its existing PIN, then enroll a Coffer Story.",
+                                    "Legacy file? Enter its existing PIN, then set up the Coffer Rotunda.",
                                 )
                                 .size(12.0)
                                 .color(theme::LOCK_TEXT_SECONDARY),
@@ -308,27 +319,21 @@ impl CofferlyApp {
                     }
                     let is_reveal = matches!(
                         self.lock_mode,
-                        LockMode::SetupReveal | LockMode::MigrateReveal | LockMode::ChangeReveal
-                    );
-                    let is_migration = matches!(
-                        self.lock_mode,
-                        LockMode::MigrateReveal | LockMode::MigrateConfirm
+                        LockMode::SetupReveal | LockMode::ChangeReveal
                     );
                     let is_change = matches!(
                         self.lock_mode,
                         LockMode::ChangeReveal | LockMode::ChangeConfirm
                     );
                     let heading = if is_reveal {
-                        if is_migration {
-                            "Move to Coffer Story"
-                        } else if is_change {
+                        if is_change {
                             "Your replacement Coffer Story"
                         } else {
                             "Your new Coffer Story"
                         }
                     } else if matches!(
                         self.lock_mode,
-                        LockMode::SetupConfirm | LockMode::MigrateConfirm | LockMode::ChangeConfirm
+                        LockMode::SetupConfirm | LockMode::ChangeConfirm
                     ) {
                         "Confirm your Coffer Story"
                     } else if self.restore.is_some() {
@@ -378,16 +383,13 @@ impl CofferlyApp {
                                 )
                                 .clicked()
                             {
-                                self.lock_mode = if is_migration {
-                                    LockMode::MigrateConfirm
-                                } else if is_change {
+                                self.lock_mode = if is_change {
                                     LockMode::ChangeConfirm
                                 } else {
                                     LockMode::SetupConfirm
                                 };
                                 self.reset_story_entry();
                             }
-                            if is_migration && ui.button("Cancel migration").clicked() { self.cancel_story_migration(); }
                             if is_change && ui.button("Cancel").clicked() { self.cancel_story_change(); }
                         });
                         if self.lock_mode == LockMode::SetupReveal && self.can_start_restore() {
@@ -484,23 +486,6 @@ impl CofferlyApp {
                                         .clicked() =>
                                 {
                                     self.back_to_story_reveal();
-                                }
-                                LockMode::MigrateConfirm => {
-                                    if ui
-                                        .add_enabled(!self.unlocking, egui::Button::new("Back"))
-                                        .clicked()
-                                    {
-                                        self.back_to_story_reveal();
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !self.unlocking,
-                                            egui::Button::new("Cancel migration"),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.cancel_story_migration();
-                                    }
                                 }
                                 LockMode::ChangeConfirm => {
                                     if ui
@@ -613,8 +598,16 @@ impl CofferlyApp {
 
     fn rotunda_lock_screen(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let confirming_restore = self
+            .restore
+            .as_ref()
+            .is_some_and(|restore| restore.decrypted.is_some());
         match self.lock_mode {
-            LockMode::RotundaSetup | LockMode::RotundaReveal | LockMode::RecoveryShow => {
+            _ if confirming_restore => crate::forget_typed_recovery_code(&ctx),
+            LockMode::RotundaSetup
+            | LockMode::RotundaReveal
+            | LockMode::RecoveryShow
+            | LockMode::UpgradeIntro => {
                 crate::forget_typed_recovery_code(&ctx);
             }
             // Screens that take a key keep Space for peeking.
@@ -644,6 +637,8 @@ impl CofferlyApp {
                             .show(ui, |ui| {
                                 ui.set_width(ROTUNDA_CARD_WIDTH);
                                 match self.lock_mode {
+                                    _ if confirming_restore => self.restore_confirm_panel(ui),
+                                    LockMode::UpgradeIntro => self.upgrade_intro_panel(ui),
                                     LockMode::RotundaSetup => self.rotunda_setup_panel(ui),
                                     LockMode::RotundaReveal => self.layout_reveal_panel(ui),
                                     LockMode::RecoveryShow => self.recovery_show_panel(ui),
@@ -716,10 +711,13 @@ impl CofferlyApp {
             ui.label("Changes are disabled. Move the file aside to start fresh.");
             return;
         };
-        let guidance = format!(
+        let mut guidance = format!(
             "Choose a pedestal, then its object, until {} are placed. Hold Space to peek.",
             screen.k()
         );
+        if let Some(restore) = &self.restore {
+            guidance = format!("{} {guidance}", restore_guidance(&restore.file_name));
+        }
         let progress = screen.progress_text();
         let announcement = screen.announcement().to_owned();
         let complete = screen.is_complete();
@@ -729,6 +727,8 @@ impl CofferlyApp {
         let confirming = self.lock_mode == LockMode::RotundaConfirm;
         let heading = if confirming {
             "Confirm your layout"
+        } else if self.restore.is_some() {
+            "Unlock the backup"
         } else {
             "Welcome back"
         };
@@ -793,12 +793,29 @@ impl CofferlyApp {
             {
                 self.show_recovery_code_entry();
             }
+            self.cancel_restore_button(ui);
         });
     }
 
+    fn cancel_restore_button(&mut self, ui: &mut egui::Ui) {
+        if self.restore.is_some()
+            && ui
+                .add_enabled(!self.unlocking, egui::Button::new("Cancel restore"))
+                .clicked()
+        {
+            crate::forget_typed_recovery_code(ui.ctx());
+            self.cancel_restore();
+        }
+    }
+
     fn cancel_enrollment_button(&mut self, ui: &mut egui::Ui) {
+        let label = if self.upgrading_from_pin() {
+            "Cancel migration"
+        } else {
+            "Cancel"
+        };
         if ui
-            .add_enabled(!self.unlocking, egui::Button::new("Cancel"))
+            .add_enabled(!self.unlocking, egui::Button::new(label))
             .clicked()
         {
             crate::forget_typed_recovery_code(ui.ctx());
@@ -806,17 +823,14 @@ impl CofferlyApp {
         }
     }
 
-    /// First run: nothing is created until the parent asks for it.
-    fn rotunda_setup_panel(&mut self, ui: &mut egui::Ui) {
-        self.rotunda_heading(
-            ui,
-            "Set up the Coffer Rotunda",
-            "Cofferly creates a layout of objects for you to remember, and a Recovery Code to print.",
-        );
+    fn show_layout_button(&mut self, ui: &mut egui::Ui) {
         let left = self.layout_budget.left();
+        let enabled = self.save_enabled && !self.unlocking && left > 0;
         ui.add_space(10.0);
-        let start = primary_button("Show my layout");
-        if ui.add_enabled(!self.unlocking && left > 0, start).clicked() {
+        if ui
+            .add_enabled(enabled, primary_button("Show my layout"))
+            .clicked()
+        {
             self.start_rotunda_setup();
         }
         if self.layout_budget.is_used() {
@@ -829,6 +843,76 @@ impl CofferlyApp {
         if left == 0 {
             ui.label("Close and reopen Cofferly to start again.");
         }
+    }
+
+    /// Moving an older vault: what will happen, before anything is created.
+    fn upgrade_intro_panel(&mut self, ui: &mut egui::Ui) {
+        let old_key = if self.upgrading_from_pin() {
+            "PIN"
+        } else {
+            "Coffer Story"
+        };
+        self.rotunda_heading(
+            ui,
+            "Upgrade to the Coffer Rotunda",
+            "Cofferly creates a layout of objects for you to remember, and a Recovery Code to print. Your wallets stay the same.",
+        );
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Your {old_key} opens this vault until you have confirmed both. Cofferly then keeps a copy of the old vault, which your {old_key} still opens."
+            ))
+            .size(13.0)
+            .color(theme::LOCK_TEXT_SECONDARY),
+        );
+        self.show_layout_button(ui);
+        ui.add_space(8.0);
+        self.cancel_enrollment_button(ui);
+    }
+
+    /// Offered beside the status line after a Coffer Story unlock.
+    pub fn upgrade_card(&mut self, ui: &mut egui::Ui) {
+        if self.upgrade_card_dismissed || !self.can_upgrade() {
+            return;
+        }
+        egui::Frame::new()
+            .fill(theme::CARD_BG)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Upgrade to the Coffer Rotunda (stronger key, printed Recovery Code)",
+                        )
+                        .size(12.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.add(primary_button("Upgrade now")).clicked() {
+                            self.begin_upgrade();
+                        }
+                        if ui.button("Not now").clicked() {
+                            self.upgrade_card_dismissed = true;
+                            self.set_status_info(
+                                "You can upgrade later in Settings → Coffer Story.",
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    /// First run: nothing is created until the parent asks for it.
+    fn rotunda_setup_panel(&mut self, ui: &mut egui::Ui) {
+        self.rotunda_heading(
+            ui,
+            "Set up the Coffer Rotunda",
+            "Cofferly creates a layout of objects for you to remember, and a Recovery Code to print.",
+        );
+        self.show_layout_button(ui);
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new("Moving from another PC? Restore a Cofferly backup instead.")
@@ -1175,11 +1259,11 @@ impl CofferlyApp {
         } else {
             ("Use Recovery Code", "Unlock")
         };
-        self.rotunda_heading(
-            ui,
-            heading,
-            "Spaces, hyphens and letter case do not matter.",
-        );
+        let mut guidance = "Spaces, hyphens and letter case do not matter.".to_owned();
+        if let Some(restore) = &self.restore {
+            guidance = format!("{} {guidance}", restore_guidance(&restore.file_name));
+        }
+        self.rotunda_heading(ui, heading, &guidance);
         let enabled = self.rotunda_input_enabled();
         let Some(screen) = self.rotunda.as_mut() else {
             return;
@@ -1227,6 +1311,7 @@ impl CofferlyApp {
             {
                 self.show_rotunda_entry();
             }
+            self.cancel_restore_button(ui);
         });
     }
 
@@ -1722,6 +1807,10 @@ impl CofferlyApp {
                                     ("Coffer Story", "previous Coffer Story")
                                 };
                                 let (last_backup, color) = match &self.last_backup {
+                                    Some(date) if self.last_backup_predates_credential => (
+                                        format!("Last backup: {date} (uses your key from before the upgrade). Back up again."),
+                                        theme::NEGATIVE,
+                                    ),
                                     Some(date) if self.last_backup_predates_story => (
                                         format!("Last backup: {date} (uses your {previous_key}). Back up again."),
                                         theme::NEGATIVE,
@@ -1816,6 +1905,7 @@ impl CofferlyApp {
                                     {
                                         self.begin_recovery_reissue();
                                     }
+                                    self.pre_v4_copy_controls(ui);
                                 },
                             );
                         } else {
@@ -1835,20 +1925,28 @@ impl CofferlyApp {
                                         .color(theme::TEXT_SECONDARY),
                                     );
                                     ui.add_space(8.0);
-                                    if ui
-                                        .add_sized(
-                                            [178.0, 38.0],
-                                            egui::Button::new(
-                                                egui::RichText::new("Change Coffer Story")
-                                                    .strong()
-                                                    .color(egui::Color32::WHITE),
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_sized(
+                                                [178.0, 38.0],
+                                                primary_button("Change Coffer Story"),
                                             )
-                                            .fill(theme::ACCENT_DARK),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.begin_story_change();
-                                    }
+                                            .clicked()
+                                        {
+                                            self.begin_story_change();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                self.can_upgrade(),
+                                                egui::Button::new("Upgrade…")
+                                                    .min_size(egui::vec2(110.0, 38.0)),
+                                            )
+                                            .on_hover_text("Move this vault to the Coffer Rotunda")
+                                            .clicked()
+                                        {
+                                            self.begin_upgrade();
+                                        }
+                                    });
                                 },
                             );
                         }
@@ -1977,6 +2075,49 @@ impl CofferlyApp {
             self.show_settings = false;
             self.prompts.dismiss_delete_wallet();
         }
+    }
+
+    /// Removing the vault kept by an upgrade. Takes two clicks and is never done unasked.
+    fn pre_v4_copy_controls(&mut self, ui: &mut egui::Ui) {
+        let names: Vec<_> = self
+            .removable_pre_v4_copies
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Kept from before the upgrade: {}. It opens with the key you used then.",
+                names.join(", ")
+            ))
+            .size(12.0)
+            .color(theme::TEXT_SECONDARY),
+        );
+        ui.add_space(6.0);
+        if !self.prompts.remove_pre_v4_pending() {
+            if ui.button("Remove the pre-upgrade copy").clicked() {
+                self.prompts.arm_remove_pre_v4();
+            }
+            return;
+        }
+        ui.label(
+            egui::RichText::new("Remove it from this PC? This cannot be undone.")
+                .size(12.0)
+                .strong()
+                .color(theme::NEGATIVE),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Remove copy").clicked() {
+                self.remove_pre_v4_copies();
+            }
+            if ui.button("Keep it").clicked() {
+                self.prompts.dismiss_remove_pre_v4();
+            }
+        });
     }
 
     pub fn entry_form(&mut self, ui: &mut egui::Ui) {
@@ -2521,6 +2662,10 @@ impl CofferlyApp {
             self.begin_entry_edit(entry_index);
         }
     }
+}
+
+fn restore_guidance(file_name: &str) -> String {
+    format!("Use the key that opened {file_name} when it was made. Nothing on this PC changes until you confirm.")
 }
 
 fn primary_button(text: &str) -> egui::Button<'_> {

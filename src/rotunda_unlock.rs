@@ -13,8 +13,11 @@ use crate::data::AppData;
 use crate::envelope_v4::{rotunda_k, SlotKind, V4Session, VaultError};
 use crate::recovery_code::RecoveryCode;
 use crate::rotunda::{ObjectId, PedestalId, RotundaEntry, ALCOVES};
-use crate::{format_cooldown, io, story, BackgroundCryptoResult, CofferlyApp, LockMode};
+use crate::{
+    format_cooldown, io, story, BackgroundCryptoResult, CofferlyApp, LockMode, PendingRestore,
+};
 
+pub(crate) const RESTORE_LAYOUT_PROMPT: &str = "Place the objects for this backup.";
 /// Longest single peek, in seconds.
 pub(crate) const PEEK_MAX: f64 = 5.0;
 /// Seconds without input after which a half-finished entry is wiped.
@@ -526,23 +529,31 @@ impl CofferlyApp {
     }
 
     pub(crate) fn show_recovery_code_entry(&mut self) {
-        if self.unlocking {
+        if self.unlocking || self.open_elsewhere {
             return;
         }
         self.leave_rotunda_screen();
         if let Some(screen) = self.rotunda.as_mut() {
             screen.focus_next = Some(FocusTarget::RecoveryCode);
             self.lock_mode = LockMode::RotundaRecovery;
-            self.set_status_info("Type the Recovery Code you printed.");
+            self.set_status_info(if self.restore.is_some() {
+                "Type the Recovery Code for this backup."
+            } else {
+                "Type the Recovery Code you printed."
+            });
         }
     }
 
     pub(crate) fn show_rotunda_entry(&mut self) {
-        if self.unlocking {
+        if self.unlocking || self.open_elsewhere {
             return;
         }
         self.leave_rotunda_screen();
-        self.set_status_info("Place your objects to unlock Cofferly.");
+        self.set_status_info(if self.restore.is_some() {
+            RESTORE_LAYOUT_PROMPT
+        } else {
+            "Place your objects to unlock Cofferly."
+        });
     }
 
     pub(crate) fn seal_rotunda(&mut self) {
@@ -609,14 +620,19 @@ impl CofferlyApp {
 
     /// Argon2id runs on a background thread; `poll_unlock` applies the result.
     fn start_v4_unlock(&mut self, kind: SlotKind, canonical: Zeroizing<String>) {
-        let Some(raw) = self.raw_bytes.clone() else {
+        let backup = self.restore.as_ref().map(PendingRestore::bytes);
+        let Some(raw) = backup.or(self.raw_bytes.as_deref()).map(<[u8]>::to_vec) else {
             return;
         };
         let epoch = self.unlock_epoch;
         let (tx, rx) = std::sync::mpsc::channel();
         self.unlock_rx = Some(rx);
         self.unlocking = true;
-        self.set_status_info("Unlocking…");
+        self.set_status_info(if self.restore.is_some() {
+            "Checking the backup…"
+        } else {
+            "Unlocking…"
+        });
         std::thread::spawn(move || {
             let outcome = io::open_v4(&raw, kind, &canonical);
             let _ = tx.send(BackgroundCryptoResult::V4Unlock {
@@ -640,9 +656,19 @@ impl CofferlyApp {
         match outcome {
             Ok((data, session)) => {
                 self.leave_rotunda_screen();
+                if self.restore.is_some() {
+                    self.apply_restore_decrypt(
+                        Ok((data, session.into())),
+                        kind == SlotKind::RecoveryCode,
+                    );
+                    return;
+                }
                 match kind {
                     SlotKind::Rotunda => {
                         self.apply_unlock(data, session);
+                        // The layout has now opened the vault from the lock screen, so the
+                        // copy from before the upgrade may be offered for removal.
+                        self.removable_pre_v4_copies = io::pre_v4_copies(&self.data_path);
                     }
                     SlotKind::RecoveryCode => self.begin_layout_replacement(data, session),
                 }

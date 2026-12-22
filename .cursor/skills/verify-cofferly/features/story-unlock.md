@@ -1,7 +1,7 @@
 # Story unlock
 
 ## Sub-features
-Pick six story objects to unlock; Legacy PIN migration path.
+Pick six story objects to unlock; the upgrade card afterwards; Legacy PIN migration path (to the Rotunda).
 
 ## How to get to it (user POV)
 Launch with an existing vault.

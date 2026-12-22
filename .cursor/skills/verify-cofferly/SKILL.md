@@ -14,7 +14,7 @@ Surface: native desktop GUI (eframe/egui, wgpu). No server, no ports, no network
 ```bash
 EVID=${EVID:-/workspace/verify-$(date +%F)/cofferly-evidence}; mkdir -p "$EVID"
 cargo build --release --locked            # -> target/release/Cofferly
-D=$(mktemp -d)                            # empty data dir = first-run Coffer Story setup, no seed needed
+D=$(mktemp -d)                            # empty data dir = first-run Coffer Rotunda setup, no seed needed
 # setsid makes the launcher its own process group leader: PGID == its PID, so cleanup is `kill -- -PGID`.
 COFFERLY_DATA_DIR=$D setsid xvfb-run -a -s "-screen 0 1280x800x24" bash -c \
   "target/release/Cofferly 2>$EVID/live-stderr.log & sleep 12; import -window root $EVID/live-first-launch.png; wait" &
