@@ -551,9 +551,12 @@ fn rc_03_after_a_failed_save_the_layout_can_be_confirmed_again() {
     let mut j = Journey::after_recovery_unlock("RC-03");
     let layout = j.shown_layout();
     j.click("I know it — continue");
-    let blocked = j.dir.path().join("not-a-directory");
-    std::fs::write(&blocked, b"").unwrap();
-    let real_path = std::mem::replace(&mut j.h.state_mut().data_path, blocked.join(DATA_FILE_NAME));
+    // A directory where the vault file should be: reading it fails the same way on every
+    // platform, unlike a path under a plain file (not found on Windows, which reads as
+    // "the vault vanished").
+    let unreadable = j.dir.path().join("a-directory");
+    std::fs::create_dir(&unreadable).unwrap();
+    let real_path = std::mem::replace(&mut j.h.state_mut().data_path, unreadable);
     j.enter(&layout);
     j.finish();
     assert!(j.status().ends_with(RETRY_HINT), "{}", j.status());
