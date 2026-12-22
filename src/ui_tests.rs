@@ -313,14 +313,14 @@ fn journey_failed_save_rolls_back_the_entry_and_keeps_the_draft() {
     let mut h = harness();
     first_run_setup(&mut h);
 
-    // Make the vault path unwritable on every OS: move the data dir aside and
-    // put a regular file where the directory was (parent-is-a-file).
-    let data_dir = dir.path().join("Cofferly");
-    let saved_dir = dir.path().join("Cofferly.saved");
-    let saved_vault = saved_dir.join("vault.cofferly");
-    std::fs::rename(&data_dir, &saved_dir).unwrap();
-    std::fs::write(&data_dir, b"not a directory").unwrap();
-    let vault_before = std::fs::read(&saved_vault).unwrap();
+    let vault_path = vault_path(&dir);
+    let vault_before = std::fs::read(&vault_path).unwrap();
+    // A directory where the vault file should be: reading it fails the same way on every
+    // platform, and the data dir is left alone (Windows cannot rename a folder that holds
+    // the open vault lock file).
+    let blocked_target = dir.path().join("blocked-vault-target");
+    std::fs::create_dir(&blocked_target).unwrap();
+    h.state_mut().data_path = blocked_target;
 
     record_snack_spend(&mut h);
 
@@ -343,5 +343,5 @@ fn journey_failed_save_rolls_back_the_entry_and_keeps_the_draft() {
         Some("5.00"),
         "amount draft is still in the form"
     );
-    assert_eq!(std::fs::read(&saved_vault).unwrap(), vault_before);
+    assert_eq!(std::fs::read(&vault_path).unwrap(), vault_before);
 }
