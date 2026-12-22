@@ -16,6 +16,7 @@ use crate::{StatusSeverity, APP_NAME, APP_VERSION, PIN_LENGTH};
 /// Fits the smallest window, 820 points wide.
 const ROTUNDA_CARD_WIDTH: f32 = 750.0;
 const ROTUNDA_ROW_WIDTH: f32 = 180.0;
+const CHAMBER_SIZE: egui::Vec2 = egui::vec2(558.0, 330.0);
 
 impl CofferlyApp {
     pub fn lock_screen(&mut self, ui: &mut egui::Ui) {
@@ -704,7 +705,7 @@ impl CofferlyApp {
         }
     }
 
-    /// List mode: every pedestal as a row, grouped by alcove.
+    /// Where a layout is entered: in the 3D chamber, or as a list of every pedestal.
     fn rotunda_panel(&mut self, ui: &mut egui::Ui) {
         let Some(screen) = &self.rotunda else {
             // The header could not be read; the status line says so.
@@ -732,6 +733,17 @@ impl CofferlyApp {
         } else {
             "Welcome back"
         };
+        if self.chamber_available() {
+            // First in tab order.
+            let other = if self.list_view {
+                "3D view"
+            } else {
+                "List view"
+            };
+            if ui.button(other).clicked() {
+                self.list_view = !self.list_view;
+            }
+        }
         self.rotunda_heading(ui, heading, &guidance);
 
         crate::show_live_status(
@@ -745,17 +757,21 @@ impl CofferlyApp {
         );
         placement_announcement(ui, &announcement);
 
-        egui::Grid::new("rotunda_alcoves")
-            .num_columns(4)
-            .spacing([10.0, 8.0])
-            .show(ui, |ui| {
-                for (index, pedestals) in alcoves.into_iter().enumerate() {
-                    self.alcove_group(ui, pedestals, input_enabled);
-                    if index % 4 == 3 {
-                        ui.end_row();
+        if self.chamber_visible() {
+            self.chamber_view(ui, input_enabled);
+        } else {
+            egui::Grid::new("rotunda_alcoves")
+                .num_columns(4)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    for (index, pedestals) in alcoves.into_iter().enumerate() {
+                        self.alcove_group(ui, pedestals, input_enabled);
+                        if index % 4 == 3 {
+                            ui.end_row();
+                        }
                     }
-                }
-            });
+                });
+        }
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -795,6 +811,99 @@ impl CofferlyApp {
             }
             self.cancel_restore_button(ui);
         });
+    }
+
+    /// The chamber, with the selected alcove's rows beside it. The rows reach every pedestal,
+    /// including one that stands hidden behind an object.
+    fn chamber_view(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        ui.horizontal_top(|ui| {
+            self.chamber_canvas(ui);
+            ui.vertical(|ui| {
+                let Some(selected) = self.rotunda.as_ref().map(|screen| screen.selected()) else {
+                    return;
+                };
+                let group: Vec<_> = crate::rotunda::PedestalId::all()
+                    .filter(|at| at.alcove() == selected.alcove())
+                    .collect();
+                if let Ok(group) = group.try_into() {
+                    self.alcove_group(ui, group, enabled);
+                }
+                ui.add_space(6.0);
+                for (label, alcoves) in [("Turn left", -1), ("Turn right", 1)] {
+                    let button =
+                        egui::Button::new(label).min_size(egui::vec2(ROTUNDA_ROW_WIDTH, 32.0));
+                    if ui.add_enabled(!self.unlocking, button).clicked() {
+                        if let Some(screen) = self.rotunda.as_mut() {
+                            screen.turn_chamber(alcoves);
+                        }
+                    }
+                }
+                ui.label(
+                    egui::RichText::new("Drag or use the arrow keys to look around.")
+                        .size(12.0)
+                        .color(theme::LOCK_TEXT_SECONDARY),
+                );
+            });
+        });
+    }
+
+    fn chamber_canvas(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let (_, rect) = ui.allocate_space(CHAMBER_SIZE);
+        // Not a Tab stop: the rows beside it do the same from the keyboard.
+        let response = ui.interact(
+            rect,
+            egui::Id::unique("rotunda_chamber"),
+            egui::Sense::CLICK | egui::Sense::DRAG,
+        );
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Rotunda chamber"));
+
+        let clicked = response
+            .clicked()
+            .then(|| response.interact_pointer_pos())
+            .flatten()
+            .and_then(|pointer| self.rotunda.as_ref()?.pedestal_under(pointer));
+        if let Some(pedestal) = clicked {
+            self.open_object_list(pedestal);
+        }
+        let (Some(screen), Some(chamber)) = (self.rotunda.as_mut(), self.chamber.as_ref()) else {
+            return;
+        };
+        if response.dragged() && !self.unlocking {
+            screen.drag_chamber(response.drag_delta());
+        }
+        let camera = screen.aim_chamber(&ctx, rect);
+        let hover = response
+            .hover_pos()
+            .filter(|_| !response.dragged())
+            .and_then(|pointer| screen.pedestal_under(pointer));
+        if hover.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let selected = screen.selected();
+        let focused = ctx.memory(|m| m.has_focus(crate::rotunda_unlock::row_id(selected)));
+        let marks = crate::rotunda::Marks {
+            hover,
+            focus: focused.then_some(selected),
+        };
+        let pixels = rect.size() * ctx.pixels_per_point();
+        if let Some(frame) = screen.chamber_frame(&camera, pixels, marks) {
+            ui.painter().add(chamber.paint(&ctx, rect, frame));
+        }
+        let name = hover.unwrap_or(selected).name();
+        let galley = ui.painter().layout_no_wrap(
+            name,
+            egui::FontId::proportional(14.0),
+            egui::Color32::WHITE,
+        );
+        let at = rect.left_bottom() + egui::vec2(12.0, -12.0 - galley.size().y);
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(at, galley.size()).expand(5.0),
+            egui::CornerRadius::same(6),
+            egui::Color32::from_black_alpha(170),
+        );
+        ui.painter().galley(at, galley, egui::Color32::WHITE);
     }
 
     fn cancel_restore_button(&mut self, ui: &mut egui::Ui) {

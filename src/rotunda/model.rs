@@ -92,6 +92,8 @@ const _: () = {
 pub struct PedestalId(u8);
 
 impl PedestalId {
+    pub const FIRST: Self = Self(0);
+
     pub fn new(index: u8) -> Option<Self> {
         (u32::from(index) < PEDESTALS).then_some(Self(index))
     }
@@ -141,6 +143,11 @@ impl ObjectId {
             .iter()
             .position(|(candidate, _)| *candidate == id)?;
         u8::try_from(index).ok().map(Self)
+    }
+
+    /// Index into `story::CATALOG`.
+    pub fn index(self) -> u8 {
+        self.0
     }
 
     /// The frozen catalog id used in the canonical encoding.
@@ -216,6 +223,13 @@ fn check_k(k: u8) -> Result<(), String> {
 }
 
 /// Canonical bytes for `k` placements of catalog ids on pedestal numbers, given in any order.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only tests read or build canonical forms directly"
+    )
+)]
 pub fn encode(k: u8, placements: &[(u8, &str)]) -> Result<Zeroizing<String>, String> {
     let mut parsed = Zeroizing::new(Vec::with_capacity(placements.len()));
     for &(pedestal, object) in placements {
@@ -228,6 +242,13 @@ pub fn encode(k: u8, placements: &[(u8, &str)]) -> Result<Zeroizing<String>, Str
 }
 
 /// Reads a canonical form. Accepts exactly the strings that `encode` produces.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only tests read or build canonical forms directly"
+    )
+)]
 pub fn decode(canonical: &str) -> Result<Layout, String> {
     let layout = parse(canonical).ok_or("not a Rotunda layout")??;
     // Re-encoding refuses any other spelling, such as unsorted or unpadded placements.
@@ -237,6 +258,13 @@ pub fn decode(canonical: &str) -> Result<Layout, String> {
     Ok(layout)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only tests read or build canonical forms directly"
+    )
+)]
 fn parse(canonical: &str) -> Option<Result<Layout, String>> {
     let (k, body) = canonical.strip_prefix(PREFIX)?.split_once(':')?;
     let k = k.parse().ok()?;

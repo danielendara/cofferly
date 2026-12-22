@@ -12,7 +12,9 @@ use crate::crypto::random_bytes;
 use crate::data::AppData;
 use crate::envelope_v4::{rotunda_k, SlotKind, V4Session, VaultError};
 use crate::recovery_code::RecoveryCode;
-use crate::rotunda::{ObjectId, PedestalId, RotundaEntry, ALCOVES};
+use crate::rotunda::{
+    pedestal_at, Camera, ChamberFrame, Marks, ObjectId, PedestalId, RotundaEntry, Viewport, ALCOVES,
+};
 use crate::{
     format_cooldown, io, story, BackgroundCryptoResult, CofferlyApp, LockMode, PendingRestore,
 };
@@ -108,6 +110,58 @@ impl Peek {
     }
 }
 
+/// How long the chamber takes to turn by one alcove, in seconds.
+const TURN_SECONDS: f32 = 0.15;
+
+/// Which way the 3D view looks, and the pedestal its rows and keys refer to.
+struct ChamberView {
+    /// Where this attempt started; Home returns to it.
+    start: f32,
+    yaw: f32,
+    pitch: f32,
+    /// Whether the last change is animated. Dragging follows the pointer at once.
+    eased: bool,
+    selected: PedestalId,
+    /// The camera of the last frame, which is the one a click was aimed with.
+    drawn: Option<Camera>,
+}
+
+impl ChamberView {
+    fn new(start: f32) -> Self {
+        let mut view = Self {
+            start,
+            yaw: start,
+            pitch: 0.0,
+            eased: false,
+            selected: PedestalId::FIRST,
+            drawn: None,
+        };
+        view.select_faced();
+        view
+    }
+
+    /// Selects the faced alcove's pedestal on the tier that is already selected.
+    fn select_faced(&mut self) {
+        let tier = self.selected.tier();
+        let towards = |at: PedestalId| (at.azimuth() - self.yaw).cos();
+        if let Some(faced) = PedestalId::all()
+            .filter(|at| at.tier() == tier)
+            .max_by(|a, b| towards(*a).total_cmp(&towards(*b)))
+        {
+            self.selected = faced;
+        }
+    }
+
+    fn look(&mut self, camera: Camera, eased: bool) {
+        (self.yaw, self.pitch, self.eased) = (camera.yaw(), camera.pitch(), eased);
+        self.select_faced();
+    }
+
+    fn camera(&self, viewport: Viewport) -> Camera {
+        Camera::new(self.yaw, self.pitch, viewport)
+    }
+}
+
 /// Where keyboard focus goes when the target is next drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusTarget {
@@ -128,6 +182,7 @@ pub(crate) struct RotundaUnlock {
     pub(crate) chooser: Option<PedestalId>,
     pub(crate) recovery_input: Zeroizing<String>,
     pub(crate) focus_next: Option<FocusTarget>,
+    chamber: ChamberView,
     peek: Peek,
     peeking: bool,
     /// Text for screen readers, and when it was first shown.
@@ -151,6 +206,7 @@ impl RotundaUnlock {
             chooser: None,
             recovery_input: Zeroizing::new(String::new()),
             focus_next: None,
+            chamber: ChamberView::new(0.0),
             peek: Peek::default(),
             peeking: false,
             announcement: None,
@@ -173,6 +229,72 @@ impl RotundaUnlock {
         if let Ok(bytes) = random_bytes() {
             self.turn = u16::from_le_bytes(bytes);
         }
+        self.face(self.turn);
+    }
+
+    /// Turns the chamber to a fraction of a full turn out of 65536.
+    pub(crate) fn face(&mut self, turn: u16) {
+        self.turn = turn;
+        self.chamber = ChamberView::new(f32::from(turn) / 65_536.0 * std::f32::consts::TAU);
+    }
+
+    /// The pedestal that the 3D view's rows and keys refer to.
+    pub(crate) fn selected(&self) -> PedestalId {
+        self.chamber.selected
+    }
+
+    pub(crate) fn drag_chamber(&mut self, delta: egui::Vec2) {
+        let camera = self.chamber.camera(NO_VIEWPORT).dragged(delta.into());
+        self.chamber.look(camera, false);
+    }
+
+    /// Turns by whole alcoves: right on screen when positive.
+    pub(crate) fn turn_chamber(&mut self, alcoves_right: i8) {
+        // Alcove numbers grow to the left as seen from inside.
+        let camera = self.chamber.camera(NO_VIEWPORT).turned(-alcoves_right);
+        self.chamber.look(camera, true);
+    }
+
+    /// The camera for this frame. Remembers it, because the next click is aimed with it.
+    pub(crate) fn aim_chamber(&mut self, ctx: &egui::Context, rect: egui::Rect) -> Camera {
+        let view = &mut self.chamber;
+        let reduced_motion = ctx.global_style().animation_time == 0.0;
+        let seconds = if view.eased && !reduced_motion {
+            TURN_SECONDS
+        } else {
+            0.0
+        };
+        let yaw = ctx.animate_value_with_time(egui::Id::unique("rotunda_yaw"), view.yaw, seconds);
+        let viewport = Viewport {
+            min: rect.min.into(),
+            size: rect.size().into(),
+        };
+        let camera = Camera::new(yaw, view.pitch, viewport);
+        view.drawn = Some(camera);
+        camera
+    }
+
+    /// The current direction in a view of `size`, for measuring.
+    pub(crate) fn camera_for(&self, size: egui::Vec2) -> Camera {
+        self.chamber.camera(Viewport {
+            min: [0.0; 2],
+            size: size.into(),
+        })
+    }
+
+    /// The pedestal under `pointer` as last drawn.
+    pub(crate) fn pedestal_under(&self, pointer: egui::Pos2) -> Option<PedestalId> {
+        pedestal_at(self.chamber.drawn.as_ref()?, pointer.into(), &self.entry)
+    }
+
+    /// The chamber as `camera` sees it, for an image of `size` pixels.
+    pub(crate) fn chamber_frame(
+        &self,
+        camera: &Camera,
+        size: egui::Vec2,
+        marks: Marks,
+    ) -> Option<ChamberFrame> {
+        ChamberFrame::new(camera, size.into(), &self.entry, self.peeking, marks)
     }
 
     /// Back to how a new screen starts, including a peek that must see Space up first.
@@ -249,6 +371,12 @@ impl RotundaUnlock {
         expired
     }
 }
+
+/// Turning a camera does not depend on what it is drawn in.
+const NO_VIEWPORT: Viewport = Viewport {
+    min: [0.0; 2],
+    size: [0.0; 2],
+};
 
 pub(crate) fn row_id(pedestal: PedestalId) -> egui::Id {
     egui::Id::unique(("rotunda_row", pedestal.index()))
@@ -337,6 +465,27 @@ fn move_focus_with_arrows(ctx: &egui::Context, ids: &[(egui::Id, bool)], columns
     });
 }
 
+/// Takes the keys that turn the chamber: Left and Right by one alcove, Home back to where the
+/// attempt started. Focus on a row follows to the same tier of the newly faced alcove.
+fn turn_with_keys(ctx: &egui::Context, screen: &mut RotundaUnlock) {
+    let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+    let on_row = ctx.memory(|memory| memory.has_focus(row_id(screen.selected())));
+    if pressed(egui::Key::ArrowLeft) {
+        screen.turn_chamber(-1);
+    } else if pressed(egui::Key::ArrowRight) {
+        screen.turn_chamber(1);
+    } else if pressed(egui::Key::Home) {
+        let home = Camera::new(screen.chamber.start, 0.0, NO_VIEWPORT);
+        screen.chamber.look(home, true);
+    } else {
+        return;
+    }
+    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    if on_row {
+        screen.focus_next = Some(FocusTarget::Row(screen.selected()));
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static LAST_SEALED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -359,6 +508,12 @@ impl CofferlyApp {
             .read_response(hold_button_id())
             .is_some_and(|button| button.is_pointer_button_down_on());
         let unlocking = self.unlocking;
+        let turnable = self.chamber_visible()
+            && !unlocking
+            && matches!(
+                self.lock_mode,
+                LockMode::RotundaUnlock | LockMode::RotundaConfirm
+            );
         let Some(screen) = self.rotunda.as_mut() else {
             return;
         };
@@ -424,11 +579,23 @@ impl CofferlyApp {
             for group in screen.alcoves() {
                 move_focus_with_arrows(ctx, &group.map(|at| (row_id(at), true)), 1);
             }
+            if turnable {
+                turn_with_keys(ctx, screen);
+            }
         }
 
         if expired {
             self.set_status_info("Cleared after 2 minutes without input.");
         }
+    }
+
+    /// Whether the 3D view can be drawn. False for good after a graphics error.
+    pub(crate) fn chamber_available(&self) -> bool {
+        self.chamber.as_ref().is_some_and(|c| c.is_ready())
+    }
+
+    pub(crate) fn chamber_visible(&self) -> bool {
+        self.chamber_available() && !self.list_view
     }
 
     /// Cloaks placements when eframe stops drawing because the window is hidden.
@@ -468,6 +635,7 @@ impl CofferlyApp {
         let Some(screen) = self.rotunda.as_mut() else {
             return;
         };
+        screen.chamber.selected = pedestal;
         if screen.is_complete() && !screen.is_filled(pedestal) {
             let k = screen.k;
             self.set_status_info(format!(

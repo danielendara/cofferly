@@ -16,9 +16,9 @@ const TIER_HEIGHT: [f32; 3] = [0.6, 1.2, 1.8];
 pub const PEDESTAL_RADIUS: f32 = 0.35;
 /// Height of a hologram's centre above its pedestal's top.
 const HOLOGRAM_LIFT: f32 = 0.45;
-const HOLOGRAM_RADIUS: f32 = 0.40;
+pub const HOLOGRAM_RADIUS: f32 = 0.40;
 
-const EYE: Vec3 = [0.0, 1.5, 0.0];
+pub const EYE: Vec3 = [0.0, 1.5, 0.0];
 const FOV_Y_DEGREES: f32 = 60.0;
 const Z_NEAR: f32 = 0.05;
 const Z_FAR: f32 = 50.0;
@@ -182,6 +182,10 @@ impl Camera {
 
     /// Where a world position appears, in points. The result can be outside the viewport.
     /// `None` when the position is not in front of the camera.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests need screen positions yet")
+    )]
     pub fn project(&self, [x, y, z]: Vec3) -> Option<[f32; 2]> {
         let clip = transform(&self.view_projection()?, [x, y, z, 1.0]);
         let w = clip[3];

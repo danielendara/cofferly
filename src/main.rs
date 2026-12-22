@@ -79,6 +79,7 @@ fn main() -> eframe::Result<()> {
             .with_icon(app_icon()),
         // Avoid restoring a previous window size over documentation captures.
         persist_window: !capturing,
+        multisampling: rotunda::EGUI_MSAA,
         ..Default::default()
     };
 
@@ -356,6 +357,10 @@ pub(crate) struct CofferlyApp {
     /// The window was asked to close during a save and closes when it ends.
     close_deferred: bool,
     story_icon_textures: HashMap<&'static str, egui::TextureHandle>,
+    /// Draws the Rotunda in 3D; `None` where list mode is the only view.
+    chamber: Option<rotunda::ChamberRenderer>,
+    /// The parent switched from the 3D view to the list.
+    list_view: bool,
     parent_unlocked: bool,
     save_enabled: bool,
     /// Another running copy of Cofferly holds the vault. Implies `!save_enabled`.
@@ -662,6 +667,8 @@ impl CofferlyApp {
             calibration: None,
             close_deferred: false,
             story_icon_textures,
+            chamber: load_chamber(cc),
+            list_view: false,
             parent_unlocked: false,
             save_enabled,
             open_elsewhere,
@@ -3414,35 +3421,50 @@ fn load_open_coffer_image(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     ))
 }
 
-fn load_story_icon_textures(ctx: &egui::Context) -> HashMap<&'static str, egui::TextureHandle> {
-    macro_rules! add_icons {
-        ($($id:literal),+ $(,)?) => {{
-            let mut textures = HashMap::new();
-            $(
-                let bytes = include_bytes!(concat!("../assets/story-icons/", $id, ".png"));
-                if let Ok(image) = image::load_from_memory(bytes) {
-                    let rgba = image.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    textures.insert(
-                        $id,
-                        ctx.load_texture(
-                            concat!("coffer-story-icon-", $id),
-                            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-                            egui::TextureOptions::LINEAR,
-                        ),
-                    );
-                }
-            )+
-            textures
-        }};
-    }
+/// The 3D renderer, where this computer has a graphics adapter for it.
+/// `COFFERLY_ROTUNDA_RENDERER` (`gpu` or `list`) overrides the choice for tests and capture.
+fn load_chamber(cc: &eframe::CreationContext<'_>) -> Option<rotunda::ChamberRenderer> {
+    let state = cc.wgpu_render_state.as_ref()?;
+    let choice = std::env::var("COFFERLY_ROTUNDA_RENDERER").ok();
+    rotunda::wants_chamber(choice.as_deref(), state.adapter.get_info().device_type)
+        .then(|| rotunda::ChamberRenderer::new(state))
+}
 
-    add_icons!(
-        "acorn", "anchor", "apple", "balloon", "book", "bridge", "candle", "castle", "cat",
-        "cloud", "compass", "crown", "diamond", "drum", "feather", "fish", "flower", "fox",
-        "globe", "sun", "hammer", "hat", "heart", "house", "key", "kite", "lantern", "leaf",
-        "lemon", "map",
-    )
+/// The PNG for each catalog object, by its id.
+macro_rules! story_icons {
+    ($($id:literal),+ $(,)?) => {
+        const STORY_ICONS: [(&str, &[u8]); story::CATALOG.len()] = [
+            $(($id, include_bytes!(concat!("../assets/story-icons/", $id, ".png")))),+
+        ];
+    };
+}
+
+story_icons!(
+    "acorn", "anchor", "apple", "balloon", "book", "bridge", "candle", "castle", "cat", "cloud",
+    "compass", "crown", "diamond", "drum", "feather", "fish", "flower", "fox", "globe", "sun",
+    "hammer", "hat", "heart", "house", "key", "kite", "lantern", "leaf", "lemon", "map",
+);
+
+/// The decoded icon of a catalog object.
+fn story_icon(id: &str) -> Option<image::RgbaImage> {
+    let (_, bytes) = STORY_ICONS.iter().find(|(icon, _)| *icon == id)?;
+    Some(image::load_from_memory(bytes).ok()?.to_rgba8())
+}
+
+fn load_story_icon_textures(ctx: &egui::Context) -> HashMap<&'static str, egui::TextureHandle> {
+    STORY_ICONS
+        .iter()
+        .filter_map(|&(id, _)| {
+            let rgba = story_icon(id)?;
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let texture = ctx.load_texture(
+                format!("coffer-story-icon-{id}"),
+                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                egui::TextureOptions::LINEAR,
+            );
+            Some((id, texture))
+        })
+        .collect()
 }
 
 #[cfg(test)]

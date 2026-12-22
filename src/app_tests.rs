@@ -13,6 +13,8 @@ use tempfile::{tempdir, TempDir};
 fn test_app() -> (CofferlyApp, TempDir) {
     let dir = tempdir().unwrap();
     let app = CofferlyApp {
+        chamber: None,
+        list_view: false,
         data: default_app_data(),
         raw_bytes: None,
         session: None,
