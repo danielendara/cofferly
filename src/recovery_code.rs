@@ -5,7 +5,7 @@
 //! symbol, and grouped as `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XC`.
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "no screen uses the version 4 vault API yet")
+    expect(dead_code, reason = "no screen issues a Recovery Code yet")
 )]
 
 use std::fmt;

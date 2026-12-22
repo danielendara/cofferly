@@ -11,6 +11,9 @@ use egui_kittest::Harness;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "rotunda_ui_tests.rs"]
+mod rotunda_unlock_journeys;
+
 /// Accessible name of the empty description field (it embeds the length).
 const DESCRIPTION_EMPTY: &str = "What was it for? 0 of 100 characters";
 

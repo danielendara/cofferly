@@ -5,6 +5,7 @@ use chacha20poly1305::{
 use rand::{rngs::SysRng, TryRng};
 use zeroize::Zeroizing;
 
+use crate::envelope_v4::V4Session;
 use crate::kdf::{argon2id, KdfParams};
 
 /// Version 2 and 3 envelope format: `[version][salt 16][wrap_nonce 24][wrapped_key][payload_nonce 24][ciphertext]`.
@@ -36,6 +37,30 @@ pub struct SessionCrypto {
     /// Salt + wrapped data key under the current credential. Reused across saves.
     envelope: EnvelopeHeader,
     version: u8,
+}
+
+/// The open vault's key, in the format its file uses. Saves follow the variant, so a
+/// version 4 vault is never written back as version 3.
+#[derive(Debug)]
+pub enum VaultSession {
+    Story(SessionCrypto),
+    V4(Box<V4Session>),
+}
+
+impl VaultSession {
+    pub fn is_legacy_pin(&self) -> bool {
+        matches!(self, Self::Story(session) if session.version() == LEGACY_PIN_VERSION)
+    }
+
+    pub fn is_v4(&self) -> bool {
+        matches!(self, Self::V4(_))
+    }
+}
+
+impl From<SessionCrypto> for VaultSession {
+    fn from(session: SessionCrypto) -> Self {
+        Self::Story(session)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -137,7 +162,7 @@ impl SessionCrypto {
         Ok(())
     }
 
-    fn encrypt_payload(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn encrypt_payload(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         let (payload_nonce, ciphertext) = encrypt_with_key(&self.data_key, plaintext)?;
         let env = &self.envelope;
 
@@ -239,7 +264,7 @@ pub fn decrypt(encrypted: &[u8], pin: &str) -> Result<(Zeroizing<Vec<u8>>, Sessi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::kdf::kdf_calls;
 
@@ -364,7 +389,7 @@ mod tests {
     const GOLDEN_V3_STORY: [&str; 6] = ["acorn", "anchor", "apple", "balloon", "book", "bridge"];
     const GOLDEN_V3_PLAINTEXT: &[u8] = b"cofferly golden vault v3";
 
-    fn bytes_from_hex(hex: &str) -> Vec<u8> {
+    pub(crate) fn bytes_from_hex(hex: &str) -> Vec<u8> {
         (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
@@ -396,7 +421,7 @@ mod tests {
     /// A version 4 vault written by this code on 2026-12-21 from fixed test credentials.
     /// It plays the same part as the version 3 blob above, and the same rule applies: if
     /// this test fails, do not regenerate the blob, add a new format version.
-    const GOLDEN_V4_VAULT_HEX: &str = "\
+    pub(crate) const GOLDEN_V4_VAULT_HEX: &str = "\
          04434f464645524c59ed00003392a3603ca4e9816411e80dd4f92d5502010104\
          01000001000300000001000000f5fbf7f21ed76a908981969d24d6048f86ae2c\
          d17ef5c19d1d01b31feb52ec9ca548e5e54b8b80cdb72b483d7dcf9f1142938f\
@@ -407,9 +432,10 @@ mod tests {
          48522dc0aacdcfbffac72495980127c7d97144bfc80c9ab5376e80325346a75f\
          2c3a40632654837344860e3afa29a1f8d350498639a169f07d4916cdcb42c10d\
          2e57b753813390a9a6112b088b";
-    const GOLDEN_V4_ROTUNDA: &str = "coffer-rotunda-v1:4:03=fox;11=lantern;20=acorn;35=map";
+    pub(crate) const GOLDEN_V4_ROTUNDA: &str =
+        "coffer-rotunda-v1:4:03=fox;11=lantern;20=acorn;35=map";
     const GOLDEN_V4_RECOVERY_CODE: &str = "00041-06105-0R3GG-28A1C-60T3G-F6";
-    const GOLDEN_V4_PLAINTEXT: &[u8] = b"cofferly golden vault v4";
+    pub(crate) const GOLDEN_V4_PLAINTEXT: &[u8] = b"cofferly golden vault v4";
 
     #[test]
     fn golden_v4_vault_written_by_an_earlier_build_still_opens() {

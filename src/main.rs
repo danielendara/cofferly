@@ -20,6 +20,7 @@ mod print_html;
 mod prompts;
 mod recovery_code;
 mod rotunda;
+mod rotunda_unlock;
 mod story;
 mod theme;
 mod views;
@@ -41,7 +42,7 @@ const AUTO_LOCK_WARN: Duration = Duration::from_secs(2 * 60);
 const UNLOCK_COOLDOWN_MINUTES: [u64; 6] = [1, 2, 5, 15, 30, 60];
 const UI_STATE_KEY: &str = "cofferly/ui_state";
 
-use crypto::SessionCrypto;
+use crypto::{SessionCrypto, VaultSession};
 use data::{
     child_name_taken, default_app_data, format_ledger_date, parse_ledger_date, valid_cents,
     valid_child_name, valid_description, AppData, Entry, EntryKind, LedgerSort, OwnedLedgerRow,
@@ -49,9 +50,10 @@ use data::{
 };
 use io::{
     cleanup_temp_print_artifacts, data_path, prepare_data_vault, reserve_private_temp_path,
-    save_encrypted,
+    save_vault,
 };
 use money::{format_money, format_money_input, parse_dollars_to_cents};
+use rotunda_unlock::RotundaUnlock;
 use theme::{
     app_icon, balance_color, configure_style, wallet_card_chrome, WALLET_CARD_HEIGHT,
     WALLET_PICKER_WIDTH,
@@ -177,7 +179,7 @@ struct MutationSnapshot {
 
 /// The secret a vault write encrypts with: an established session already holds
 /// the data key, so only a fresh vault needs the unlock secret (Coffer Story or legacy PIN).
-fn save_secret_for(session: &Option<SessionCrypto>, data: &AppData) -> String {
+fn save_secret_for(session: &Option<VaultSession>, data: &AppData) -> String {
     if session.is_some() {
         String::new()
     } else {
@@ -262,6 +264,10 @@ pub(crate) enum LockMode {
     SetupConfirm,
     Story,
     LegacyPin,
+    /// Version 4 vault: place objects on the Rotunda.
+    RotundaUnlock,
+    /// Version 4 vault: type the Recovery Code instead.
+    RotundaRecovery,
     MigrateReveal,
     MigrateConfirm,
     ChangeReveal,
@@ -279,7 +285,7 @@ pub(crate) struct CofferlyApp {
     data: AppData,
     raw_bytes: Option<Vec<u8>>,
     /// Present while parent mode is unlocked; enables saves without re-running Argon2id.
-    session: Option<SessionCrypto>,
+    session: Option<VaultSession>,
     selected_wallet: usize,
     ledger_sort: LedgerSort,
     /// Cached sorted ledger for the selected wallet; invalidated on mutation / selection / sort.
@@ -309,6 +315,11 @@ pub(crate) struct CofferlyApp {
     pending_story: Option<[&'static str; story::STORY_LENGTH]>,
     story_selections: Vec<&'static str>,
     display_order: Vec<&'static str>,
+    /// Entry state of a version 4 vault's unlock screens; `None` for every other vault.
+    rotunda: Option<RotundaUnlock>,
+    /// Goes up whenever a version 4 unlock screen is left; results from an older epoch are
+    /// dropped.
+    unlock_epoch: u64,
     story_icon_textures: HashMap<&'static str, egui::TextureHandle>,
     parent_unlocked: bool,
     save_enabled: bool,
@@ -348,6 +359,10 @@ pub(crate) struct CofferlyApp {
 
 enum BackgroundCryptoResult {
     Unlock(Result<(AppData, SessionCrypto), String>),
+    V4Unlock {
+        epoch: u64,
+        outcome: Result<(AppData, VaultSession), envelope_v4::VaultError>,
+    },
     RestoreDecrypt(Result<(AppData, SessionCrypto), String>),
     StorySetup {
         lock_mode: LockMode,
@@ -461,6 +476,7 @@ impl CofferlyApp {
             }
         };
 
+        let mut rotunda = None;
         let (save_enabled, lock_mode, status) = if let Some(err) = storage_error {
             (
                 false,
@@ -469,6 +485,25 @@ impl CofferlyApp {
                     "Could not prepare saved data: {err}. Changes are disabled."
                 )),
             )
+        } else if let Some(bytes) = raw_bytes
+            .as_ref()
+            .filter(|bytes| bytes.first() == Some(&crypto::VAULT_V4_VERSION))
+        {
+            match RotundaUnlock::for_vault(bytes) {
+                Ok(screen) => {
+                    rotunda = Some(screen);
+                    (
+                        true,
+                        LockMode::RotundaUnlock,
+                        Status::info("Place your objects to unlock Cofferly."),
+                    )
+                }
+                Err(err) => (
+                    false,
+                    LockMode::RotundaUnlock,
+                    Status::error(err.to_string()),
+                ),
+            }
         } else if let Some(bytes) = &raw_bytes {
             if crypto::is_current_format(bytes) {
                 let mode = if bytes.first() == Some(&crypto::LEGACY_PIN_VERSION) {
@@ -550,6 +585,8 @@ impl CofferlyApp {
             story_selections: Vec::new(),
             display_order: story::shuffled_catalog()
                 .unwrap_or_else(|_| story::CATALOG.iter().map(|(id, _)| *id).collect()),
+            rotunda,
+            unlock_epoch: 0,
             story_icon_textures,
             parent_unlocked: false,
             save_enabled,
@@ -825,21 +862,23 @@ impl CofferlyApp {
     /// Opens the vault, then posts any weekly allowance due as of today. Returns
     /// the allowance status (also folded into the status line) so callers that
     /// replace the status line, like restore, can keep it.
-    fn apply_unlock(&mut self, data: AppData, session: SessionCrypto) -> Option<Status> {
+    fn apply_unlock(&mut self, data: AppData, session: impl Into<VaultSession>) -> Option<Status> {
         self.apply_unlock_on(data, session, Local::now().date_naive())
     }
 
     fn apply_unlock_on(
         &mut self,
         data: AppData,
-        session: SessionCrypto,
+        session: impl Into<VaultSession>,
         today: NaiveDate,
     ) -> Option<Status> {
+        let session = session.into();
         if self.selected_wallet >= data.wallets.len() {
             self.selected_wallet = 0;
         }
         self.data = data;
-        let legacy = session.version() == crypto::LEGACY_PIN_VERSION;
+        let legacy = session.is_legacy_pin();
+        let v4 = session.is_v4();
         self.session = Some(session);
         self.parent_unlocked = !legacy;
         self.clear_pin_digits();
@@ -856,7 +895,9 @@ impl CofferlyApp {
             );
             None
         } else {
-            let unlocked = if self.previous_data_backup_preserved {
+            let unlocked = if v4 {
+                "Cofferly unlocked."
+            } else if self.previous_data_backup_preserved {
                 "Coffer Story unlocked. Verify your wallets before removing the data.json backup."
             } else {
                 "Coffer Story unlocked."
@@ -918,7 +959,7 @@ impl CofferlyApp {
         let mut parts = Vec::new();
         if !posted.is_empty() {
             let secret = save_secret_for(&self.session, &next);
-            match save_encrypted(&self.data_path, &next, &secret, &mut self.session) {
+            match save_vault(&self.data_path, &next, &secret, &mut self.session) {
                 Ok(encrypted) => {
                     self.raw_bytes = Some(encrypted);
                     self.data = next;
@@ -976,6 +1017,9 @@ impl CofferlyApp {
                             self.register_unlock_failure(&err);
                         }
                     },
+                    BackgroundCryptoResult::V4Unlock { epoch, outcome } => {
+                        self.apply_v4_unlock(epoch, outcome)
+                    }
                     BackgroundCryptoResult::RestoreDecrypt(outcome) => {
                         self.apply_restore_decrypt(outcome)
                     }
@@ -983,7 +1027,7 @@ impl CofferlyApp {
                         if self.lock_mode != lock_mode {
                             if let Err(StorySetupError::Rewrap { session, .. }) = outcome {
                                 if self.session.is_none() {
-                                    self.session = Some(*session);
+                                    self.session = Some((*session).into());
                                 }
                             }
                         } else {
@@ -1018,6 +1062,7 @@ impl CofferlyApp {
             self.draft = session.stashed_draft;
         }
         self.clear_pin_digits();
+        self.leave_rotunda_screen();
         self.cleanup_temp_artifacts();
         self.set_status_info("Locked. Unlock parent mode to make changes.");
     }
@@ -1111,6 +1156,10 @@ impl CofferlyApp {
 
     pub(crate) fn begin_story_change(&mut self) {
         if !self.can_change("Unlock parent mode before changing the Coffer Story.") {
+            return;
+        }
+        if self.session.as_ref().is_some_and(VaultSession::is_v4) {
+            self.set_status_err("This vault does not use a Coffer Story.");
             return;
         }
         match story::generate() {
@@ -1226,8 +1275,9 @@ impl CofferlyApp {
 
         let existing_session = match lock_mode {
             LockMode::MigrateConfirm | LockMode::ChangeConfirm => match self.session.take() {
-                Some(session) => Some(session),
-                None => {
+                Some(VaultSession::Story(session)) => Some(session),
+                other => {
+                    self.session = other;
                     self.set_status_err(
                         "Your unlock session expired. Unlock Cofferly again to retry.",
                     );
@@ -1250,7 +1300,7 @@ impl CofferlyApp {
     }
 
     fn apply_story_setup_success(&mut self, success: StorySetupSuccess) {
-        self.session = Some(success.session);
+        self.session = Some(success.session.into());
         self.raw_bytes = Some(success.encrypted);
         match success.lock_mode {
             LockMode::SetupConfirm => {
@@ -1289,7 +1339,7 @@ impl CofferlyApp {
                 self.set_status_err("Could not secure the new Coffer Story.");
             }
             StorySetupError::Rewrap { message, session } => {
-                self.session = Some(*session);
+                self.session = Some((*session).into());
                 self.set_status_err(format!("Could not prepare migration: {message}"));
             }
             StorySetupError::SaveFresh { message } => {
@@ -2540,6 +2590,8 @@ impl CofferlyApp {
                 let count = data.wallets.len();
                 self.raw_bytes = Some(restore.bytes);
                 self.save_enabled = true;
+                // Only Coffer Story backups can be opened here so far.
+                self.rotunda = None;
                 self.lock_mode = LockMode::Story;
                 let allowance = self.apply_unlock(data, session);
                 let kept = kept
@@ -2633,7 +2685,7 @@ impl CofferlyApp {
     }
 
     fn save_encrypted_data_and_refresh_ref(&mut self, pin: &str) -> Result<(), String> {
-        let encrypted = save_encrypted(&self.data_path, &self.data, pin, &mut self.session)?;
+        let encrypted = save_vault(&self.data_path, &self.data, pin, &mut self.session)?;
         self.raw_bytes = Some(encrypted);
         Ok(())
     }
@@ -2668,6 +2720,10 @@ impl eframe::App for CofferlyApp {
 
     fn on_exit(&mut self) {
         self.cleanup_temp_artifacts();
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.cloak_while_hidden(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3134,8 +3190,8 @@ fn wallet_selection_announcement(name: &str, balance_cents: i64) -> String {
     format!("{}, balance {}", name, format_money(balance_cents))
 }
 
-/// Free wrong attempts before the cooldown starts. Absorbs an honest misclick
-/// without materially changing brute-force math against the ~4×10⁸-story keyspace.
+/// Wrong attempts allowed before the cooldown starts, so an honest misclick costs no wait.
+/// Every kind of unlock credential shares the same count.
 const UNLOCK_GRACE_ATTEMPTS: u32 = 2;
 
 fn unlock_cooldown_duration(failed_attempts: u32) -> Duration {

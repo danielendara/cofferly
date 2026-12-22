@@ -4,8 +4,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-use crate::crypto::SessionCrypto;
+use crate::crypto::{SessionCrypto, VaultSession};
 use crate::data::AppData;
+use crate::envelope_v4::{SlotKind, V4Session, VaultError};
 use crate::{APP_NAME, DATA_FILE_NAME, PREVIOUS_DATA_FILE_NAME};
 use chrono::NaiveDate;
 
@@ -177,6 +178,21 @@ pub fn decrypt_app_data(
         .map(|data| (data, session))
 }
 
+/// Opens a version 4 vault through one key slot. Contents that decrypt but are not usable
+/// app data are `Damaged`, like contents that do not decrypt.
+pub fn open_v4(
+    bytes: &[u8],
+    kind: SlotKind,
+    canonical: &str,
+) -> Result<(AppData, VaultSession), VaultError> {
+    let (plain, session) = V4Session::open(bytes, kind, canonical)?;
+    let data = serde_json::from_slice::<AppData>(&plain)
+        .ok()
+        .and_then(crate::data::normalize_app_data)
+        .ok_or(VaultError::Damaged)?;
+    Ok((data, VaultSession::V4(Box::new(session))))
+}
+
 /// Decrypt a backup with the Coffer Story entered for it.
 pub fn open_backup(bytes: &[u8], secret: &str) -> Result<(AppData, SessionCrypto), String> {
     decrypt_app_data(bytes, secret).map_err(|err| match err {
@@ -269,6 +285,31 @@ pub fn save_encrypted(
     );
     let encrypted = crate::crypto::encrypt(&json, pin, session)?;
 
+    write_atomically(path, &encrypted)?;
+    Ok(encrypted)
+}
+
+/// Saves `data` in the open vault's own format. Without a session this creates a Coffer
+/// Story vault for `pin` and keeps its session.
+pub fn save_vault(
+    path: &Path,
+    data: &AppData,
+    pin: &str,
+    session: &mut Option<VaultSession>,
+) -> Result<Vec<u8>, String> {
+    let json = Zeroizing::new(
+        serde_json::to_vec(data).map_err(|err| format!("Failed to serialize data: {err}"))?,
+    );
+    let encrypted = match session {
+        Some(VaultSession::V4(session)) => session.seal(&json).map_err(|err| err.to_string())?,
+        Some(VaultSession::Story(session)) => session.encrypt_payload(&json)?,
+        None => {
+            let mut story = None;
+            let encrypted = crate::crypto::encrypt(&json, pin, &mut story)?;
+            *session = story.map(VaultSession::Story);
+            encrypted
+        }
+    };
     write_atomically(path, &encrypted)?;
     Ok(encrypted)
 }
