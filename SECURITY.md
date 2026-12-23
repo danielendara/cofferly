@@ -28,7 +28,7 @@ Private ledger data is stored locally on the user's machine.
 
 Ledger data is encrypted at rest with XChaCha20-Poly1305 (authenticated encryption). Keys are derived with Argon2id, using a random salt. Derived keys, Argon2id working memory and plaintext serialization/decryption buffers are zeroized after use.
 
-**Coffer Rotunda vaults** encrypt the ledger with a random 32-byte data key. The Rotunda layout and the Recovery Code each unlock that key through their own slot in the file. The Recovery Code is printed; the Rotunda layout is never printed.
+**Coffer Rotunda vaults** encrypt the ledger with a random 32-byte data key. The Rotunda layout and the Recovery Code each unlock that key through their own slot in the file. The Recovery Code is printed; the Rotunda layout is never printed. Upgrading an older vault creates a fresh data key.
 
 - Each slot stores its Argon2id parameters and salt. The parameters are authenticated, and the ledger's authentication covers the whole file header.
 - New and upgraded vaults use 3 iterations, 1 lane and, chosen for the computer that sets them up, 256, 192, 128, 96 or 64 MiB of memory (256 MiB is the default).
