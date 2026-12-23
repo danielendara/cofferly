@@ -14,6 +14,10 @@ fn test_app() -> (CofferlyApp, TempDir) {
     let dir = tempdir().unwrap();
     let app = CofferlyApp {
         chamber: None,
+        forced_view: None,
+        adapter: None,
+        simple_view: false,
+        capsule_texture: None,
         list_view: false,
         data: default_app_data(),
         raw_bytes: None,
@@ -1326,6 +1330,7 @@ fn restarting_with_more_than_two_wallets_keeps_the_previously_selected_wallet() 
             last_backup: None,
             last_backup_predates_story: false,
             last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
     let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -1443,6 +1448,18 @@ fn last_entry_kind_persists_through_save() {
 }
 
 #[test]
+fn simple_view_persists_through_save_and_restores() {
+    let (mut app, _dir) = test_app();
+    app.simple_view = true;
+
+    let mut storage = FakeStorage::default();
+    eframe::App::save(&mut app, &mut storage);
+
+    assert!(restore_ui_state(Some(&storage), 1).simple_view);
+    assert!(!restore_ui_state(None, 1).simple_view);
+}
+
+#[test]
 fn last_entry_kind_restores_into_a_fresh_draft_on_construction() {
     let dir = tempdir().unwrap();
     let _data_dir = ScopedDataDir::set(dir.path());
@@ -1461,6 +1478,7 @@ fn last_entry_kind_restores_into_a_fresh_draft_on_construction() {
             last_backup: None,
             last_backup_predates_story: false,
             last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
     let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -1590,6 +1608,7 @@ fn ui_state_without_last_entry_kind_field_still_loads_and_defaults_to_deduction(
             last_backup: None,
             last_backup_predates_story: false,
             last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
 
@@ -3443,6 +3462,7 @@ fn relaunch_restores_wallet_by_index_and_starts_ledger_filters_empty() {
             last_backup: None,
             last_backup_predates_story: false,
             last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
     let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -3474,6 +3494,7 @@ fn restore_ui_state_clamps_selected_wallet_to_the_last_wallet() {
             last_backup: Some("2026-01-02".to_owned()),
             last_backup_predates_story: false,
             last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
 

@@ -13,7 +13,8 @@ use crate::data::AppData;
 use crate::envelope_v4::{rotunda_k, SlotKind, V4Session, VaultError};
 use crate::recovery_code::RecoveryCode;
 use crate::rotunda::{
-    pedestal_at, Camera, ChamberFrame, Marks, ObjectId, PedestalId, RotundaEntry, Viewport, ALCOVES,
+    painter_shapes, pedestal_at, select_view, Camera, ChamberFrame, Marks, ObjectId, PedestalId,
+    RotundaEntry, View, Viewport, ALCOVES,
 };
 use crate::{
     format_cooldown, io, story, BackgroundCryptoResult, CofferlyApp, LockMode, PendingRestore,
@@ -295,6 +296,17 @@ impl RotundaUnlock {
         marks: Marks,
     ) -> Option<ChamberFrame> {
         ChamberFrame::new(camera, size.into(), &self.entry, self.peeking, marks)
+    }
+
+    /// The 2.5D view of the chamber as `camera` sees it, inside `rect`.
+    pub(crate) fn painter_shapes(
+        &self,
+        camera: &Camera,
+        rect: egui::Rect,
+        marks: Marks,
+        icon: impl Fn(Option<ObjectId>) -> Option<egui::TextureId>,
+    ) -> Vec<egui::Shape> {
+        painter_shapes(camera, rect, &self.entry, self.peeking, marks, icon)
     }
 
     /// Back to how a new screen starts, including a peek that must see Space up first.
@@ -589,13 +601,21 @@ impl CofferlyApp {
         }
     }
 
-    /// Whether the 3D view can be drawn. False for good after a graphics error.
-    pub(crate) fn chamber_available(&self) -> bool {
-        self.chamber.as_ref().is_some_and(|c| c.is_ready())
+    /// How the chamber is drawn when the list is not chosen on screen. A graphics error
+    /// makes this the 2.5D view from the next frame on.
+    pub(crate) fn scene_view(&self, ctx: &egui::Context) -> View {
+        let reduced_motion = ctx.global_style().animation_time == 0.0;
+        select_view(
+            self.forced_view,
+            self.adapter,
+            self.chamber.as_ref().is_some_and(|c| c.is_ready()),
+            self.simple_view || reduced_motion,
+        )
     }
 
+    /// Whether the chamber is on screen, in 3D or 2.5D, and not the list.
     pub(crate) fn chamber_visible(&self) -> bool {
-        self.chamber_available() && !self.list_view
+        self.forced_view != Some(View::List) && !self.list_view
     }
 
     /// Cloaks placements when eframe stops drawing because the window is hidden.

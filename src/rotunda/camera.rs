@@ -51,7 +51,7 @@ fn multiply(a: &Mat4, b: &Mat4) -> Mat4 {
     b.map(|column| transform(a, column))
 }
 
-fn transform(m: &Mat4, v: [f32; 4]) -> [f32; 4] {
+pub(super) fn transform(m: &Mat4, v: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|row| (0..4).map(|column| m[column][row] * v[column]).sum())
 }
 

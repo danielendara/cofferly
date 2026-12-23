@@ -22,6 +22,14 @@ type AppHarness = Harness<'static, CofferlyApp>;
 /// Builds the app via `CofferlyApp::new` (as `main` does). `COFFERLY_DATA_DIR`
 /// must already point at a temp dir (hold a `ScopedDataDir` for the journey).
 fn harness() -> AppHarness {
+    let mut harness = chamber_harness();
+    // Most Rotunda journeys drive every pedestal's row, so they start on the list.
+    harness.state_mut().list_view = true;
+    harness
+}
+
+/// `harness` with the views left as the app chooses them.
+fn chamber_harness() -> AppHarness {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1080.0, 720.0))
         .build_eframe(|cc| CofferlyApp::new(cc));

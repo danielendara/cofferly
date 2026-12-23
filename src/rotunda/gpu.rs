@@ -46,7 +46,7 @@ const FLAG_FOCUS: u32 = 2;
 const FLAG_ALCOVE: u32 = 4;
 
 /// Linear colours, in `ALCOVES` order.
-const ALCOVE_TINTS: [[f32; 3]; ALCOVES.len()] = [
+pub(super) const ALCOVE_TINTS: [[f32; 3]; ALCOVES.len()] = [
     [0.80, 0.36, 0.05],
     [0.03, 0.12, 0.50],
     [0.03, 0.36, 0.20],
@@ -61,7 +61,8 @@ const ALCOVE_TINTS: [[f32; 3]; ALCOVES.len()] = [
     [0.08, 0.06, 0.32],
 ];
 const ROOM_TINT: [f32; 3] = [0.24, 0.21, 0.18];
-const TIER_TINTS: [[f32; 3]; 3] = [[0.52, 0.47, 0.40], [0.62, 0.57, 0.49], [0.72, 0.67, 0.58]];
+pub(super) const TIER_TINTS: [[f32; 3]; 3] =
+    [[0.52, 0.47, 0.40], [0.62, 0.57, 0.49], [0.72, 0.67, 0.58]];
 
 /// Pedestals drawn highlighted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,18 +80,8 @@ pub fn pedestal_at(camera: &Camera, pointer: [f32; 2], entry: &RotundaEntry) -> 
     pick(&camera.ray_from_pointer(pointer)?, &filled)
 }
 
-/// Whether to draw in 3D on this adapter. `choice` overrides the default, which leaves
-/// software adapters to the list.
-pub fn wants_chamber(choice: Option<&str>, adapter: wgpu::DeviceType) -> bool {
-    match choice.map(str::trim) {
-        Some("gpu") => true,
-        Some("list" | "painter") => false,
-        _ => adapter != wgpu::DeviceType::Cpu,
-    }
-}
-
 /// Healthy until the first error in one of our own graphics resources. It never recovers:
-/// the list takes over for the rest of the run.
+/// the 2.5D view takes over for the rest of the run.
 #[derive(Clone, Debug, Default)]
 struct RenderHealth(Arc<OnceLock<String>>);
 
@@ -524,7 +515,7 @@ fn premultiplied([r, g, b, alpha]: [u8; 4]) -> [u8; 4] {
 }
 
 /// The sealed capsule: an upright pill in two halves with a band between them.
-fn capsule_icon() -> image::RgbaImage {
+pub fn capsule_icon() -> image::RgbaImage {
     image::RgbaImage::from_fn(ICON_SIZE, ICON_SIZE, |x, y| {
         let centred = |at: u32| (f64::from(at) + 0.5) - f64::from(ICON_SIZE) / 2.0;
         let (x, y) = (centred(x), centred(y));
@@ -1012,7 +1003,7 @@ impl egui_wgpu::CallbackTrait for RotundaPaint {
             Err(reason) => {
                 gpu.targets = None;
                 self.health.fail(reason);
-                // The next frame shows the list.
+                // The next frame shows the 2.5D view.
                 self.ctx.request_repaint();
                 Vec::new()
             }

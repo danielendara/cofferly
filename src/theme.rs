@@ -25,6 +25,12 @@ pub const CARD_BG: Color32 = Color32::WHITE;
 pub const BORDER: Color32 = Color32::from_rgb(216, 222, 220);
 pub const FAINT_BG: Color32 = Color32::from_rgb(246, 248, 247);
 pub const APP_BG: Color32 = Color32::from_rgb(250, 248, 244);
+/// The 2.5D Rotunda: what is behind everything, the floor, the wall and pedestal marks.
+pub const CHAMBER_DARK: Color32 = Color32::from_rgb(30, 27, 25);
+pub const CHAMBER_FLOOR: Color32 = Color32::from_rgb(92, 82, 70);
+pub const CHAMBER_WALL: Color32 = Color32::from_rgb(134, 124, 110);
+pub const CHAMBER_HOVER: Color32 = Color32::WHITE;
+pub const CHAMBER_FOCUS: Color32 = GOLD;
 /// Left wallet picker width; cards stay 50px tall so 1280×800 still fits.
 pub const WALLET_PICKER_WIDTH: f32 = 300.0;
 pub const WALLET_CARD_HEIGHT: f32 = 50.0;

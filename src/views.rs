@@ -8,6 +8,7 @@ use crate::data::{
     format_ledger_date, ledger_filter_summary, valid_child_name, LedgerRowDate, LedgerSort,
 };
 use crate::money::{format_money, format_money_input};
+use crate::rotunda::View;
 use crate::theme;
 use crate::theme::balance_color;
 use crate::{CofferlyApp, EntryFormField, LockMode};
@@ -733,12 +734,12 @@ impl CofferlyApp {
         } else {
             "Welcome back"
         };
-        if self.chamber_available() {
+        if self.forced_view != Some(View::List) {
             // First in tab order.
-            let other = if self.list_view {
-                "3D view"
-            } else {
-                "List view"
+            let other = match (self.list_view, self.scene_view(ui.ctx())) {
+                (false, _) => "List view",
+                (true, View::Chamber) => "3D view",
+                (true, _) => "Chamber view",
             };
             if ui.button(other).clicked() {
                 self.list_view = !self.list_view;
@@ -867,7 +868,8 @@ impl CofferlyApp {
         if let Some(pedestal) = clicked {
             self.open_object_list(pedestal);
         }
-        let (Some(screen), Some(chamber)) = (self.rotunda.as_mut(), self.chamber.as_ref()) else {
+        let view = self.scene_view(&ctx);
+        let Some(screen) = self.rotunda.as_mut() else {
             return;
         };
         if response.dragged() && !self.unlocking {
@@ -887,9 +889,24 @@ impl CofferlyApp {
             hover,
             focus: focused.then_some(selected),
         };
-        let pixels = rect.size() * ctx.pixels_per_point();
-        if let Some(frame) = screen.chamber_frame(&camera, pixels, marks) {
-            ui.painter().add(chamber.paint(&ctx, rect, frame));
+        match (view, self.chamber.as_ref()) {
+            (View::Chamber, Some(chamber)) => {
+                let pixels = rect.size() * ctx.pixels_per_point();
+                if let Some(frame) = screen.chamber_frame(&camera, pixels, marks) {
+                    ui.painter().add(chamber.paint(&ctx, rect, frame));
+                }
+            }
+            _ => {
+                let icon = |object: Option<crate::rotunda::ObjectId>| {
+                    let texture = match object {
+                        Some(object) => self.story_icon_textures.get(object.id()),
+                        None => self.capsule_texture.as_ref(),
+                    };
+                    texture.map(egui::TextureHandle::id)
+                };
+                ui.painter_at(rect)
+                    .extend(screen.painter_shapes(&camera, rect, marks, icon));
+            }
         }
         let name = hover.unwrap_or(selected).name();
         let galley = ui.painter().layout_no_wrap(
@@ -2014,6 +2031,11 @@ impl CofferlyApp {
                                     {
                                         self.begin_recovery_reissue();
                                     }
+                                    ui.add_space(8.0);
+                                    ui.checkbox(&mut self.simple_view, "Simple view")
+                                        .on_hover_text(
+                                            "Draw the Rotunda as a flat chamber instead of in 3D",
+                                        );
                                     self.pre_v4_copy_controls(ui);
                                 },
                             );

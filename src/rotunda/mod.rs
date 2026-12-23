@@ -3,21 +3,26 @@
 //! `model` is the only definition of a layout and of how it becomes key input. `camera` maps
 //! screen positions to pedestals, and `mesh` builds the chamber's geometry. All three are
 //! pure, so every view of the Rotunda shares them and cannot disagree. `gpu` draws the
-//! chamber and only reads an entry.
+//! chamber in 3D and `painter` in 2.5D; both only read an entry. `select_view` chooses
+//! between them and the list.
 
 mod camera;
 mod gpu;
 mod mesh;
 mod model;
+mod painter;
+mod view;
 
 pub use camera::{Camera, Viewport};
-pub use gpu::{pedestal_at, wants_chamber, ChamberFrame, ChamberRenderer, Marks, EGUI_MSAA};
+pub use gpu::{capsule_icon, pedestal_at, ChamberFrame, ChamberRenderer, Marks, EGUI_MSAA};
 #[cfg(test)]
 pub use model::{decode, encode};
 pub use model::{
     generate, Layout, ObjectId, PedestalId, RotundaEntry, ALCOVES, K_DEFAULT,
     MAX_ENROLLMENT_CANDIDATES, TIERS,
 };
+pub use painter::shapes as painter_shapes;
+pub use view::{select_view, View};
 
 #[cfg(test)]
 mod tests {

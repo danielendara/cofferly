@@ -59,6 +59,8 @@ Cofferly opens to a lock screen so kids cannot add, remove, rename, or print ent
 
 On a first run Cofferly shows you a layout: four objects, each standing on its own pedestal. Remember which object goes where; the order does not matter. Cofferly never prints or exports the layout.
 
+The layout is entered in a chamber of pedestals, or from a list with **List view**. The chamber is drawn in 3D where the graphics adapter allows it and in 2.5D elsewhere; **Settings → Coffer Rotunda → Simple view** always uses 2.5D.
+
 You also get a printed **Recovery Code**. It opens the vault if you forget the layout, and Cofferly then has you learn a new one. Print it or fill in a [recovery card](docs/recovery-card.md), and store it **away from the computer**. Nothing is saved until you have entered the layout from memory and typed the code back.
 
 > **There is no local bypass.** If both the layout and the Recovery Code are lost, the encrypted ledger **cannot be recovered**.
