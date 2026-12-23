@@ -7,7 +7,7 @@ Cofferly: local-only allowance wallet for kids. Rust + eframe/egui desktop app, 
 - Never print secrets (story words, PINs, vault contents, tokens). Never commit `vault.cofferly`, `data.json`, `.env`.
 - Always set `COFFERLY_DATA_DIR` to a temp dir when running the app; never touch a real vault. Tests that touch the data dir use `ScopedDataDir` (`src/test_support.rs`).
 - This repository is public. Report anything that could expose family data or weaken the vault privately (see `SECURITY.md`), never in a PR, issue, commit or comment.
-- `src/story.rs` `CATALOG` ids and their order, the `coffer-story-v1:` encoding, and the envelope layout and Argon2id parameters in `src/crypto.rs` are a file format: existing vaults stop opening if any of them changes. A change needs a new format version and a migration, not an edit.
+- `src/story.rs` `CATALOG` ids and their order, the `coffer-story-v1:` encoding, and the envelope layout and Argon2id parameters in `src/crypto.rs` are a file format: existing vaults stop opening if any of them changes. So are the Rotunda pedestal, alcove and tier ids in `src/rotunda/model.rs`: the `ALCOVES` and `TIERS` order and the pedestal number `3 * alcove + tier` (`PedestalId`); reordering them breaks every family's remembered layout. A change needs a new format version and a migration, not an edit.
 - Do not loosen a guard to get green: the vault guard, `scripts/check_windows_ship_manifest.py`, `scripts/check_security_workflows.py`, the coverage floor, `[lints.clippy]` in `Cargo.toml`, or `.cargo/audit.toml` (ignores need a written reason).
 
 ## Verify

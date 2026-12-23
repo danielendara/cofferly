@@ -57,11 +57,13 @@ Cofferly opens to a lock screen so kids cannot add, remove, rename, or print ent
 
 ### Coffer Rotunda
 
-On a first run Cofferly shows you a layout: four objects, each standing on its own pedestal. Remember which object goes where; the order does not matter. Cofferly never prints or exports the layout.
+On a first run Cofferly shows you a layout: four objects, each standing on its own pedestal. Remember which object goes where; the order does not matter. Cofferly never prints or exports the layout. At setup you can ask for a different layout up to two times before you choose one.
 
-The layout is entered in a chamber of pedestals, or from a list with **List view**. The chamber is drawn in 3D where the graphics adapter allows it and in 2.5D elsewhere; **Settings → Coffer Rotunda → Simple view** always uses 2.5D.
+The layout is entered in a chamber of pedestals, or from a list with **List view**. The chamber is drawn in 3D where the graphics adapter allows it and in 2.5D elsewhere; **Settings → Coffer Rotunda → Simple view** always uses 2.5D. When unlocking, placed objects stay hidden until you hold **Space** or **Hold to peek**, for up to 5 seconds at a time.
 
-You also get a printed **Recovery Code**. It opens the vault if you forget the layout, and Cofferly then has you learn a new one. Print it or fill in a [recovery card](docs/recovery-card.md), and store it **away from the computer**. Nothing is saved until you have entered the layout from memory and typed the code back.
+You also get a printed **Recovery Code**. It opens the vault if you forget the layout, and Cofferly then has you learn a new one. Print it or fill in a [recovery card](docs/recovery-card.md), and store it **away from the computer**. Nothing is saved until you have entered the layout from memory and typed the code back. **The Recovery Code is printed; the Rotunda layout is never printed.**
+
+To replace the code, choose **Settings → Coffer Rotunda → Issue a new Recovery Code**. Old backups keep the key that was in use when they were made; make a fresh backup.
 
 > **There is no local bypass.** If both the layout and the Recovery Code are lost, the encrypted ledger **cannot be recovered**.
 
@@ -76,10 +78,10 @@ The story is also the input used to encrypt the local data file. Six ordered, di
 After a Coffer Story unlock, Cofferly offers the upgrade on a card you can dismiss with **Not now**. It stays available as **Settings → Coffer Story → Upgrade…**. A vault that still uses a parent PIN shows the **Legacy PIN** screen, and a successful PIN unlock leads to the same upgrade; **Cancel migration** goes back to the PIN screen.
 
 - The vault file does not change until you have confirmed both the layout and the Recovery Code. Cancelling before that leaves it exactly as it was.
-- Cofferly first keeps a verified copy of the old vault next to it, as `vault.pre-v4-<YYYYMMDD-HHMMSS>.cofferly`. If anything goes wrong while the new vault is written, the original is put back.
+- Cofferly first keeps a verified copy of the old vault next to it, as `vault.pre-v4-<YYYYMMDD-HHMMSS>.cofferly`. If anything goes wrong while the new vault is written, Cofferly puts the original back; if it cannot, it tells you where the copy is.
 - The copy still opens with the old Coffer Story or PIN. After you have unlocked the upgraded vault with your layout, **Settings → Coffer Rotunda** offers to remove it. Cofferly never removes it by itself.
-- Backups made before the upgrade keep the key they were made with. Make a fresh backup afterwards.
-- Cofferly 0.4.0 and older cannot open an upgraded vault.
+- Old backups keep the key that was in use when they were made; make a fresh backup after upgrading.
+- Versions of Cofferly from before the Coffer Rotunda cannot open a Rotunda vault.
 
 ## Child Wallets
 
@@ -118,7 +120,7 @@ All wallets live in one encrypted `vault.cofferly` file, so a lost or reimaged d
 - **Back up:** in parent mode, open **Settings → Backup → Back up vault…** and pick a folder. Cofferly saves a byte-for-byte encrypted copy named `Cofferly-backup-YYYY-MM-DD.cofferly`, reads it back to verify it, and shows **Last backup** in Settings. It never replaces an existing file without asking.
 - **Restore or move:** on the new PC, choose **Restore from backup…**. It's on the first-run screen, or in **Settings → Backup** once parent mode is unlocked. Pick the `.cofferly` file and unlock it with the key that was in use when the backup was made: its Rotunda layout or Recovery Code, or its Coffer Story. Cofferly shows the wallets in the backup and asks you to confirm before replacing anything. The vault that was on this PC is kept next to it as `vault.pre-restore-<timestamp>.cofferly`.
 
-A backup is as private as the vault: without its key it can't be opened. If you later change your key or upgrade to the Coffer Rotunda, make a fresh backup.
+A backup is as private as the vault: without its key it can't be opened. Old backups keep the key that was in use when they were made; if you change your key or upgrade to the Coffer Rotunda, make a fresh backup.
 
 ## Windows Installer
 
@@ -205,7 +207,7 @@ Repository protection recommendations are documented in [docs/GITHUB_SETTINGS.md
 
 ## Third-party assets
 
-Story icons in `assets/story-icons/` are [Twemoji](https://github.com/twitter/twemoji) (CC-BY 4.0). See [assets/story-icons/LICENSE.txt](assets/story-icons/LICENSE.txt).
+Story icons in `assets/story-icons/` are [Twemoji](https://github.com/twitter/twemoji) (CC-BY 4.0). In the Coffer Rotunda 3D chamber they are drawn on a dark disc with a teal rim and tinted amber on hover or focus (the PNG files themselves are unmodified). See [assets/story-icons/LICENSE.txt](assets/story-icons/LICENSE.txt).
 
 ## License
 
