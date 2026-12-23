@@ -4,12 +4,15 @@
 
 ### Features
 
-- New vaults use the Coffer Rotunda: a layout of four objects to remember and a printed Recovery Code.
-- On computers with a graphics adapter the Rotunda unlock screen shows the 3D chamber: click a pedestal, drag or use the arrow keys to look around. **List view** switches to the list. (#333)
-- Without a usable graphics adapter, after a graphics error, or with **Settings → Coffer Rotunda → Simple view**, the chamber is drawn in 2.5D and works the same way. Switching views keeps what you have placed. (#334)
-- Existing Coffer Story vaults can be upgraded to the Coffer Rotunda from a dismissible card or **Settings → Coffer Story → Upgrade…**. A legacy PIN unlock now leads to the Rotunda instead of a Coffer Story. The old vault is kept as `vault.pre-v4-<YYYYMMDD-HHMMSS>.cofferly` until you remove it in Settings, and an upgrade that fails or is cancelled leaves the vault as it was. (#332)
-- Backups of Rotunda vaults can be restored with their layout or Recovery Code; Coffer Story backups still restore. (#332)
-- Only one running copy of Cofferly can change the vault, and a vault changed by another program is not saved over. (#332)
+- New vaults use the Coffer Rotunda: a layout of four objects on their own pedestals to remember, and a printed Recovery Code. (#339, #341)
+- At setup you can see up to three layouts, and nothing is saved until you have entered the layout from memory and typed the Recovery Code back. (#341)
+- The Recovery Code opens the vault if you forget the layout, and Cofferly then has you learn a new one. **Settings → Coffer Rotunda → Issue a new Recovery Code** replaces the code. (#337, #341)
+- Unlock a Rotunda vault from a list of pedestals, with placed objects hidden until you hold **Space** or **Hold to peek**. (#340)
+- On computers with a graphics adapter the Rotunda unlock screen shows the 3D chamber: click a pedestal, drag or use the arrow keys to look around. **List view** switches to the list. (#343)
+- Without a usable graphics adapter, after a graphics error, or with **Settings → Coffer Rotunda → Simple view**, the chamber is drawn in 2.5D and works the same way. Switching views keeps what you have placed. (#344)
+- Existing Coffer Story vaults can be upgraded to the Coffer Rotunda from a dismissible card or **Settings → Coffer Story → Upgrade…**. A legacy PIN unlock now leads to the Rotunda instead of a Coffer Story. The old vault is kept as `vault.pre-v4-<YYYYMMDD-HHMMSS>.cofferly` until you remove it in Settings, and an upgrade that fails or is cancelled leaves the vault as it was. (#342)
+- Backups of Rotunda vaults can be restored with their layout or Recovery Code; Coffer Story backups still restore. (#342)
+- Only one running copy of Cofferly can change the vault, and a vault changed by another program is not saved over. (#342)
 - Printed ledgers say the date they were printed (`Printed MM/DD/YYYY` under each child's balance) and the page title includes it, so saved copies get distinct names. (#227)
 
 ### Fixes
@@ -24,12 +27,14 @@
 
 ### Security
 
+- Rotunda vaults encrypt the ledger with a random data key that the layout and the Recovery Code each unlock, and the stored key-derivation settings are authenticated. (#337)
+- New and upgraded Rotunda vaults pick an Argon2id memory cost for your computer, from 64 to 256 MiB, and Argon2id working memory is wiped after each use. (#338, #341)
 - Update `ctutils` to 0.4.5 (RUSTSEC-2026-0385, a timing leak in constant-time helpers used through argon2 and chacha20poly1305). (#260)
 - `scripts/verify.sh` now runs `cargo audit`; accepted advisory ignores live in `.cargo/audit.toml`. (#241)
 
 ### Accessibility
 
-- Name each digit field on the Legacy PIN screen for screen readers. (#332)
+- Name each digit field on the Legacy PIN screen for screen readers. (#342)
 - Name the savings goal progress bar for screen readers (child, amount saved, goal, and amount to go). (#218)
 
 ### UX
