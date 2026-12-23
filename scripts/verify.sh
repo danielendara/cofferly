@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Single local verify entrypoint (mirrors and extends GitHub Actions CI). Fails fast, in order:
-# vault guard, Windows ship-manifest parity, docs self-check, fmt, clippy (lint),
+# vault guard, Windows ship-manifest parity, license check, docs self-check, fmt, clippy (lint),
 # cargo audit, unit tests, coverage gate, GUI smoke (capture under a virtual display).
 # Usage: scripts/verify.sh
 # Audit step needs network (RustSec advisory DB). Install: cargo install cargo-audit --locked
-# Step 8/8 on Linux needs xkbcommon-x11 + a Vulkan ICD (lavapipe). If missing, see the verify-cofferly skill "Headless libs".
+# Step 10/10 on Linux needs xkbcommon-x11 + a Vulkan ICD (lavapipe). If missing, see the verify-cofferly skill "Headless libs".
 # On macOS it opens the app window for a moment (it uses the real window server).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -48,7 +48,7 @@ headless_preflight() {
   if ((${#missing[@]})); then
     local joined
     joined=$(IFS=', '; echo "${missing[*]}")
-    printf 'verify preflight: missing %s for GUI smoke (step 9/9).\n' "$joined"
+    printf 'verify preflight: missing %s for GUI smoke (step 10/10).\n' "$joined"
     echo 'Install system packages or use the headless scratch-dir workaround in'
     echo '`.cursor/skills/verify-cofferly/SKILL.md` → "Headless libs".'
     exit 1
@@ -56,18 +56,21 @@ headless_preflight() {
 }
 
 if [[ "$(uname -s)" == Linux ]]; then
-  step 0/9 "headless libs (libxkbcommon-x11, Vulkan ICD)"
+  step 0/10 "headless libs (libxkbcommon-x11, Vulkan ICD)"
   headless_preflight
 fi
 
-step 1/9 "vault guard"
+step 1/10 "vault guard"
 ./scripts/check-vault-paths.sh
 
-step 2/9 "Windows ship-manifest parity"
+step 2/10 "Windows ship-manifest parity"
 python3 scripts/check_windows_ship_manifest.py
 python3 scripts/check_windows_ship_manifest.py --fixtures
 
-step 3/9 "docs self-check"
+step 3/10 "license check"
+python3 scripts/check_licenses.py
+
+step 4/10 "docs self-check"
 ./scripts/check-docs.sh
 if command -v node >/dev/null; then
   node --test scripts/pr-body-check.spec.mjs
@@ -75,27 +78,27 @@ else
   echo "node not found; skipping the PR body lint test"
 fi
 
-step 4/9 "format"
+step 5/10 "format"
 cargo fmt -- --check
 
-step 5/9 "lint (clippy)"
+step 6/10 "lint (clippy)"
 cargo clippy --all-targets --locked -- -D warnings
 
-step 6/9 "security audit (cargo audit)"
+step 7/10 "security audit (cargo audit)"
 command -v cargo-audit >/dev/null || {
   echo "cargo-audit not found; install with: cargo install cargo-audit --locked"
   exit 1
 }
 cargo audit
 
-step 7/9 "unit tests"
+step 8/10 "unit tests"
 cargo test --locked
 
-step 8/9 "coverage gate (>=74% lines, views/capture excluded)"
+step 9/10 "coverage gate (>=74% lines, views/capture excluded)"
 cargo llvm-cov --locked --fail-under-lines 74 \
   --ignore-filename-regex '(^|/)src/(views|capture)\.rs$'
 
-step 9/9 "GUI smoke (capture story-unlock and the 3D rotunda-unlock, isolated data dirs)"
+step 10/10 "GUI smoke (capture story-unlock and the 3D rotunda-unlock, isolated data dirs)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cargo build --release --locked
