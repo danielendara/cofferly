@@ -56,7 +56,9 @@ jobs:
 
       - name: License check
         if: runner.os == 'Linux'
-        run: python3 scripts/check_licenses.py
+        run: |
+          python3 -m unittest scripts/check_licenses.py
+          python3 scripts/check_licenses.py
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1

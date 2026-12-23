@@ -11,7 +11,7 @@ Cofferly: local-only allowance wallet for kids. Rust + eframe/egui desktop app, 
 - Do not loosen a guard to get green: the vault guard, `scripts/check_windows_ship_manifest.py`, `scripts/check_security_workflows.py`, the coverage floor, `[lints.clippy]` in `Cargo.toml`, or `.cargo/audit.toml` (ignores need a written reason).
 
 ## Verify
-**Run `scripts/verify.sh` before every PR.** It runs, fail-fast: vault guard, docs self-check, fmt, clippy, audit, tests, coverage gate, GUI smoke (clippy covers typecheck; run `cargo check` separately if needed). GitHub Actions CI (`.github/workflows/ci.yml`) is live on this public repo; it must also be green on the PR. CI additionally runs `python3 scripts/check_security_workflows.py`, which verify does not: run it yourself when you touch `.github/workflows/`.
+**Run `scripts/verify.sh` before every PR.** It runs, fail-fast: vault guard, Windows ship-manifest parity, license check (`scripts/check_licenses.py` + its unit tests), docs self-check, fmt, clippy, audit, tests, coverage gate, GUI smoke (clippy covers typecheck; run `cargo check` separately if needed). GitHub Actions CI (`.github/workflows/ci.yml`) is live on this public repo; it must also be green on the PR. CI additionally runs `python3 scripts/check_security_workflows.py`, which verify does not: run it yourself when you touch `.github/workflows/`.
 
 Single steps:
 - Format: `cargo fmt -- --check`
@@ -22,6 +22,7 @@ Single steps:
 - Coverage gate: `cargo llvm-cov --locked --fail-under-lines 74 --ignore-filename-regex '(^|/)src/(views|capture)\.rs$'`
 - Vault guard: `scripts/check-vault-paths.sh`
 - Windows ship manifest: `scripts/check_windows_ship_manifest.py` (fixture mode: `--fixtures`; compares `scripts/package-windows.ps1` and `installer/Cofferly.iss`, zip-only except `START-HERE.txt`)
+- License check: `python3 scripts/check_licenses.py` checks third-party Cargo crate licenses (every package in the all-platform graph, new packages limited to MIT and/or Apache-2.0 against `scripts/license_baseline.txt`) and the bundled non-Cargo asset license (`assets/story-icons/LICENSE.txt`). Its unit tests: `python3 -m unittest scripts/check_licenses.py`. The allowlist and per-package exceptions live in `scripts/check_licenses.py`. To refresh the baseline after a dependency is removed, or after a new one passes, run `python3 scripts/check_licenses.py --write-baseline` and review the diff. Wired into verify as step 3/10; CI runs it as a Linux-only `License check` step.
 - Security audit: `cargo audit` (needs `cargo install cargo-audit --locked` and network to fetch/update the RustSec advisory DB). Accepted advisory ignores live only in `.cargo/audit.toml`. To triage a new failure: prefer updating `Cargo.lock`/dependencies; if an ignore is truly warranted, add the `RUSTSEC-…` id to `[advisories] ignore` in `.cargo/audit.toml` with a short comment in the PR.
 - UI journeys: headless `egui_kittest` tests in `src/ui_tests.rs`, run by `cargo test` (`cargo test ui_tests` for only them); UI-state changes should add a journey there.
 - GUI smoke: the app's capture mode (`COFFERLY_CAPTURE`) under `xvfb-run`, wired into verify.

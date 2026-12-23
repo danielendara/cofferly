@@ -68,6 +68,7 @@ python3 scripts/check_windows_ship_manifest.py
 python3 scripts/check_windows_ship_manifest.py --fixtures
 
 step 3/10 "license check"
+python3 -m unittest scripts/check_licenses.py
 python3 scripts/check_licenses.py
 
 step 4/10 "docs self-check"
