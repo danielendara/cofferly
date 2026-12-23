@@ -6,8 +6,9 @@
 //! COFFERLY_DATA_DIR=/tmp/cofferly-capture \
 //! cargo run --release
 //!
-//! `rotunda-unlock` shows the 3D view where the renderer is in use, which on a software adapter
-//! needs `COFFERLY_ROTUNDA_RENDERER=gpu`. It also prints frame times.
+//! `rotunda-unlock` shows the 3D view where the renderer is in use and prints frame times.
+//! Elsewhere, including on a software adapter, it shows the 2.5D view.
+//! `COFFERLY_ROTUNDA_RENDERER=gpu` or `=painter` picks one of the two.
 //!
 //! `recovery-card` is an alias for `story-setup`. Run one target per process.
 //! ```
@@ -370,11 +371,11 @@ fn prepare_rotunda_unlock(app: &mut CofferlyApp) {
 /// Says which view is on screen and how fast the 3D one is at its size and at its largest.
 fn report_chamber(app: &CofferlyApp) {
     let (Some(chamber), Some(screen)) = (&app.chamber, &app.rotunda) else {
-        eprintln!("COFFERLY_CAPTURE: no 3D renderer; showing the list");
+        eprintln!("COFFERLY_CAPTURE: no 3D renderer; showing the 2.5D view");
         return;
     };
     if let Some(reason) = chamber.failure() {
-        eprintln!("COFFERLY_CAPTURE: 3D renderer failed, showing the list: {reason}");
+        eprintln!("COFFERLY_CAPTURE: 3D renderer failed, showing the 2.5D view: {reason}");
         return;
     }
     for size in [egui::vec2(558.0, 330.0), egui::vec2(1576.0, 888.0)] {

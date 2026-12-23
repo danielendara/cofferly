@@ -1,6 +1,7 @@
 use chrono::{Local, NaiveDate};
 use eframe::egui;
 use eframe::egui::Color32;
+use eframe::egui_wgpu::wgpu;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -251,6 +252,9 @@ struct UiState {
     /// The last backup was made before the vault moved to the Rotunda.
     #[serde(default)]
     last_backup_predates_credential: bool,
+    /// Settings → "Simple view".
+    #[serde(default)]
+    simple_view: bool,
 }
 
 /// A backup chosen for restore. Nothing on disk changes until its
@@ -357,9 +361,17 @@ pub(crate) struct CofferlyApp {
     /// The window was asked to close during a save and closes when it ends.
     close_deferred: bool,
     story_icon_textures: HashMap<&'static str, egui::TextureHandle>,
-    /// Draws the Rotunda in 3D; `None` where list mode is the only view.
+    /// Draws the Rotunda in 3D; `None` where that view is never used.
     chamber: Option<rotunda::ChamberRenderer>,
-    /// The parent switched from the 3D view to the list.
+    /// `COFFERLY_ROTUNDA_RENDERER`, read once at startup.
+    forced_view: Option<rotunda::View>,
+    /// The kind of graphics adapter; `None` without a render state.
+    adapter: Option<wgpu::DeviceType>,
+    /// Settings → "Simple view": draw the Rotunda in 2.5D. Persisted via `UiState`.
+    simple_view: bool,
+    /// The sealed capsule that stands for a cloaked object in the 2.5D view.
+    capsule_texture: Option<egui::TextureHandle>,
+    /// The parent switched from the chamber to the list.
     list_view: bool,
     parent_unlocked: bool,
     save_enabled: bool,
@@ -635,6 +647,13 @@ impl CofferlyApp {
         let (lock_screen_image, lock_screen_bg) = load_lock_screen_image(&cc.egui_ctx);
         let open_coffer_image = load_open_coffer_image(&cc.egui_ctx);
         let story_icon_textures = load_story_icon_textures(&cc.egui_ctx);
+        let forced_view = std::env::var("COFFERLY_ROTUNDA_RENDERER")
+            .ok()
+            .and_then(|name| rotunda::View::parse(&name));
+        let adapter = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|state| state.adapter.get_info().device_type);
 
         Self {
             data,
@@ -667,7 +686,11 @@ impl CofferlyApp {
             calibration: None,
             close_deferred: false,
             story_icon_textures,
-            chamber: load_chamber(cc),
+            chamber: load_chamber(cc, forced_view),
+            forced_view,
+            adapter,
+            simple_view: restored.simple_view,
+            capsule_texture: Some(load_capsule_texture(&cc.egui_ctx)),
             list_view: false,
             parent_unlocked: false,
             save_enabled,
@@ -2864,6 +2887,7 @@ impl eframe::App for CofferlyApp {
             last_backup: self.last_backup.clone(),
             last_backup_predates_story: self.last_backup_predates_story,
             last_backup_predates_credential: self.last_backup_predates_credential,
+            simple_view: self.simple_view,
         };
         eframe::set_value(storage, UI_STATE_KEY, &state);
     }
@@ -3255,6 +3279,7 @@ struct RestoredUiState {
     last_backup_date: Option<String>,
     last_backup_predates_story: bool,
     last_backup_predates_credential: bool,
+    simple_view: bool,
 }
 
 impl Default for RestoredUiState {
@@ -3266,6 +3291,7 @@ impl Default for RestoredUiState {
             last_backup_date: None,
             last_backup_predates_story: false,
             last_backup_predates_credential: false,
+            simple_view: false,
         }
     }
 }
@@ -3291,6 +3317,7 @@ fn restore_ui_state(storage: Option<&dyn eframe::Storage>, wallet_count: usize) 
         last_backup_date: state.last_backup,
         last_backup_predates_story: state.last_backup_predates_story,
         last_backup_predates_credential: state.last_backup_predates_credential,
+        simple_view: state.simple_view,
     }
 }
 
@@ -3421,13 +3448,26 @@ fn load_open_coffer_image(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     ))
 }
 
-/// The 3D renderer, where this computer has a graphics adapter for it.
-/// `COFFERLY_ROTUNDA_RENDERER` (`gpu` or `list`) overrides the choice for tests and capture.
-fn load_chamber(cc: &eframe::CreationContext<'_>) -> Option<rotunda::ChamberRenderer> {
+/// The 3D renderer, where it may be used. It is built even while "Simple view" is on, so
+/// that turning that off takes effect at once.
+fn load_chamber(
+    cc: &eframe::CreationContext<'_>,
+    forced: Option<rotunda::View>,
+) -> Option<rotunda::ChamberRenderer> {
     let state = cc.wgpu_render_state.as_ref()?;
-    let choice = std::env::var("COFFERLY_ROTUNDA_RENDERER").ok();
-    rotunda::wants_chamber(choice.as_deref(), state.adapter.get_info().device_type)
+    let adapter = state.adapter.get_info().device_type;
+    (rotunda::select_view(forced, Some(adapter), true, false) == rotunda::View::Chamber)
         .then(|| rotunda::ChamberRenderer::new(state))
+}
+
+fn load_capsule_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let rgba = rotunda::capsule_icon();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    ctx.load_texture(
+        "coffer-rotunda-capsule",
+        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+        egui::TextureOptions::LINEAR,
+    )
 }
 
 /// The PNG for each catalog object, by its id.

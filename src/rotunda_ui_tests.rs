@@ -56,12 +56,16 @@ struct Journey {
 
 impl Journey {
     fn open(name: &str, vault: &[u8]) -> Self {
+        Self::open_with(name, vault, harness)
+    }
+
+    fn open_with(name: &str, vault: &[u8], app: fn() -> AppHarness) -> Self {
         println!("journey {name}");
         let dir = TempDir::new().unwrap();
         let data_dir = ScopedDataDir::set(dir.path());
         std::fs::create_dir_all(vault_path(&dir).parent().unwrap()).unwrap();
         std::fs::write(vault_path(&dir), vault).unwrap();
-        let mut h = harness();
+        let mut h = app();
         // Room for every row, so no step depends on scrolling.
         h.set_size(egui::vec2(1080.0, 900.0));
         h.run_steps(3);

@@ -1,5 +1,6 @@
 use super::super::camera::Viewport;
 use super::super::model::ObjectId;
+use super::super::view::{select_view, View};
 use super::*;
 use std::sync::OnceLock;
 
@@ -289,16 +290,6 @@ fn turning_never_changes_which_pedestal_a_point_belongs_to() {
 }
 
 #[test]
-fn renderer_choice_leaves_software_adapters_to_the_list() {
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
-    assert!(wants_chamber(None, IntegratedGpu) && wants_chamber(None, DiscreteGpu));
-    assert!(!wants_chamber(None, Cpu));
-    assert!(wants_chamber(Some("gpu"), Cpu));
-    assert!(!wants_chamber(Some("list"), DiscreteGpu));
-    assert!(!wants_chamber(Some("unknown"), Cpu));
-}
-
-#[test]
 fn images_keep_their_shape_within_the_pixel_limit() {
     assert_eq!(image_size([558.4, 330.0]), Some([558, 330]));
     let [width, height] = image_size([3840.0, 2160.0]).unwrap();
@@ -354,6 +345,24 @@ fn a_broken_shader_is_caught_and_the_device_stays_usable() {
     });
     println!("caught: {}", result.err().expect("an error is reported"));
     assert!(new_gpu().is_some());
+}
+
+#[test]
+fn fb_04_a_broken_shader_leads_to_the_painter() {
+    let Some((adapter, device, queue)) = device() else {
+        return;
+    };
+    let broken = SCENE_WGSL.replace("fn fs_solid", "fn renamed");
+    let health = RenderHealth::default();
+    let built = guarded(device, || {
+        RotundaGpu::new(device, queue, samples(adapter), TARGET, &broken)
+    });
+    if let Err(reason) = built {
+        health.fail(reason);
+    }
+    let kind = Some(wgpu::DeviceType::DiscreteGpu);
+    let view = select_view(None, kind, health.failure().is_none(), false);
+    assert_eq!(view, View::Painter);
 }
 
 /// What the pointer picks at a sixteenth of a pixel's spacing around `centre`.
