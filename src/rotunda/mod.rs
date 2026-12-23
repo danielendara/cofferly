@@ -2,25 +2,26 @@
 //!
 //! `model` is the only definition of a layout and of how it becomes key input. `camera` maps
 //! screen positions to pedestals, and `mesh` builds the chamber's geometry. All three are
-//! pure, so every view of the Rotunda shares them and cannot disagree.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, unused_imports, reason = "no screen draws the chamber yet")
-)]
+//! pure, so every view of the Rotunda shares them and cannot disagree. `gpu` draws the
+//! chamber and only reads an entry.
 
 mod camera;
+mod gpu;
 mod mesh;
 mod model;
 
-pub use camera::{pick, Camera, Ray, Viewport};
-pub use mesh::{chamber, pedestal, Mesh, Vertex};
+pub use camera::{Camera, Viewport};
+pub use gpu::{pedestal_at, wants_chamber, ChamberFrame, ChamberRenderer, Marks, EGUI_MSAA};
+#[cfg(test)]
+pub use model::{decode, encode};
 pub use model::{
-    decode, encode, generate, Layout, ObjectId, PedestalId, RotundaEntry, ALCOVES, K_DEFAULT,
+    generate, Layout, ObjectId, PedestalId, RotundaEntry, ALCOVES, K_DEFAULT,
     MAX_ENROLLMENT_CANDIDATES, TIERS,
 };
 
 #[cfg(test)]
 mod tests {
+    use super::camera::{pick, Ray};
     use super::*;
 
     #[test]
@@ -43,13 +44,5 @@ mod tests {
         assert!(sealed == layout.canonical().unwrap());
         assert!(decode(&sealed).unwrap() == layout);
         assert!(encode(4, &[]).is_err());
-    }
-
-    #[test]
-    fn re_exported_meshes_are_not_empty() {
-        let scene: Mesh = chamber();
-        let first: Vertex = scene.vertices[0];
-        assert_eq!(first.position.len(), 3);
-        assert!(!pedestal(PedestalId::new(0).unwrap()).indices.is_empty());
     }
 }

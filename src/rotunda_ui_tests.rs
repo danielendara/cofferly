@@ -12,6 +12,8 @@ use egui::{Event, Key, Modifiers};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+#[path = "rotunda_chamber_ui_tests.rs"]
+mod chamber;
 #[path = "rotunda_enroll_ui_tests.rs"]
 mod enrollment;
 #[path = "rotunda_upgrade_ui_tests.rs"]

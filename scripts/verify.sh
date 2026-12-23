@@ -95,7 +95,7 @@ step 8/9 "coverage gate (>=74% lines, views/capture excluded)"
 cargo llvm-cov --locked --fail-under-lines 74 \
   --ignore-filename-regex '(^|/)src/(views|capture)\.rs$'
 
-step 9/9 "GUI smoke (capture story-unlock, isolated data dir)"
+step 9/9 "GUI smoke (capture story-unlock and the 3D rotunda-unlock, isolated data dirs)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cargo build --release --locked
@@ -121,5 +121,15 @@ COFFERLY_DATA_DIR="$tmp/data" COFFERLY_CAPTURE=story-unlock COFFERLY_CAPTURE_DIR
 test -s "$tmp/out/cofferly-story-unlock.png" || { echo "screenshot missing"; exit 1; }
 # `wc -c` instead of `stat -c %s`: the stat flags differ between GNU and BSD.
 echo "smoke OK: $(wc -c <"$tmp/out/cofferly-story-unlock.png" | tr -d ' ') byte screenshot"
+
+# The 3D view must draw even on a software adapter; the frame time line proves it was in use.
+mkdir -p "$tmp/rotunda"
+COFFERLY_DATA_DIR="$tmp/rotunda" COFFERLY_CAPTURE=rotunda-unlock COFFERLY_CAPTURE_DIR="$tmp/out" \
+  COFFERLY_ROTUNDA_RENDERER=gpu "${limit[@]}" "${run[@]}" 2>"$tmp/rotunda.log" ||
+  { cat "$tmp/rotunda.log"; echo "3D capture failed"; exit 1; }
+cat "$tmp/rotunda.log"
+grep -q 'triangles: cpu' "$tmp/rotunda.log" || { echo "3D view was not in use"; exit 1; }
+test -s "$tmp/out/cofferly-rotunda-unlock.png" || { echo "3D screenshot missing"; exit 1; }
+echo "3D smoke OK: $(wc -c <"$tmp/out/cofferly-rotunda-unlock.png" | tr -d ' ') byte screenshot"
 
 echo; echo "VERIFY PASSED"
