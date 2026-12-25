@@ -31,7 +31,7 @@ tempfile = "3"
 zeroize = { version = "1", features = ["alloc"] }
 
 [dev-dependencies]
-egui_kittest = { version = "=0.38.0", features = ["eframe"] }
+egui_kittest = { version = "=0.38.1", features = ["eframe"] }
 
 [lints.clippy]
 unwrap_used = "warn"
