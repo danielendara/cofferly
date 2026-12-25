@@ -29,6 +29,11 @@ COPY_DOCS_RECURSE_RE = re.compile(
 START_HERE_RE = re.compile(
     r'Set-Content\s+-LiteralPath\s+\(Join-Path\s+\$packageDir\s+"START-HERE\.txt"\)'
 )
+START_HERE_HEREDOC_RE = re.compile(
+    r'@"\s*\n(.*?)\"@\s*\|\s*Set-Content\s+-LiteralPath\s+\(Join-Path\s+\$packageDir\s+"START-HERE\.txt"\)',
+    re.DOTALL,
+)
+RETIRED_START_HERE_RE = re.compile(r"six-object", re.IGNORECASE)
 
 ISS_FILES_LINE_RE = re.compile(
     r'^Source:\s*"(?P<src>[^"]+)";\s*DestDir:\s*"(?P<dest>[^"]+)";\s*Flags:\s*(?P<flags>.*)$'
@@ -120,6 +125,20 @@ def paths_from_cofferly_iss(text: str) -> set[str]:
     return paths
 
 
+def check_start_here_copy(text: str) -> list[str]:
+    m = START_HERE_HEREDOC_RE.search(text)
+    if not m:
+        return []
+    body = m.group(1)
+    if RETIRED_START_HERE_RE.search(body):
+        return [
+            "START-HERE.txt copy in scripts/package-windows.ps1 must not mention "
+            "the retired six-object Coffer Story; describe Coffer Rotunda setup "
+            "and the Recovery Code (see README.md)"
+        ]
+    return []
+
+
 def compare_manifests(ps1_paths: set[str], iss_paths: set[str]) -> list[str]:
     ps1_cmp = ps1_paths - ZIP_ONLY_REL
     extra_zip_only = iss_paths & ZIP_ONLY_REL
@@ -158,9 +177,12 @@ def check_files(ps1_path: Path, iss_path: Path) -> list[str]:
         return [f"missing package script: {ps1_path}"]
     if not iss_path.is_file():
         return [f"missing installer script: {iss_path}"]
-    ps1_paths = paths_from_package_ps1(ps1_path.read_text())
+    ps1_text = ps1_path.read_text()
+    ps1_paths = paths_from_package_ps1(ps1_text)
     iss_paths = paths_from_cofferly_iss(iss_path.read_text())
-    return compare_manifests(ps1_paths, iss_paths)
+    errors = compare_manifests(ps1_paths, iss_paths)
+    errors.extend(check_start_here_copy(ps1_text))
+    return errors
 
 
 def run_fixture_checks(fix: Path) -> int:
@@ -171,6 +193,7 @@ def run_fixture_checks(fix: Path) -> int:
         ("ship-manifest-zip-only-ok", True),
         ("ship-manifest-iss-wildcard", False),
         ("ship-manifest-matching-explicit", True),
+        ("ship-manifest-start-here-retired", False),
     ]
     for name, should_pass in cases:
         ps1 = fix / f"{name}.ps1"

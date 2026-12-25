@@ -51,7 +51,8 @@ try {
 Cofferly $PackageVersion
 
 Run Cofferly.exe to start.
-On first run, Cofferly generates a six-object Coffer Story. Write it down and store it safely.
+On a first run Cofferly shows you a layout: four objects, each standing on its own pedestal. Remember which object goes where; the order does not matter.
+You also get a printed Recovery Code. Print it or use docs\recovery-card.md, and store it away from the computer.
 
 Data is stored locally in the Windows app data folder.
 "@ | Set-Content -LiteralPath (Join-Path $packageDir "START-HERE.txt")
