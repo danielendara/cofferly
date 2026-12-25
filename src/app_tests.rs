@@ -4,7 +4,7 @@ use crate::app_export::{
 };
 use crate::data::ledger_filter_summary;
 use crate::prompts::Prompts;
-use crate::test_support::{data_dir_lock, ScopedDataDir};
+use crate::test_support::{data_dir_lock, unwritable_vault_path, ScopedDataDir};
 use chrono::NaiveDate;
 use eframe::App as _;
 use eframe::Storage as _;
@@ -85,12 +85,6 @@ fn saved_data(app: &CofferlyApp, pin: &str) -> AppData {
     assert!(crypto::is_current_format(&raw));
     let (plaintext, _) = crypto::decrypt(&raw, pin).unwrap();
     serde_json::from_slice(&plaintext).unwrap()
-}
-
-fn unwritable_data_path(dir: &TempDir) -> PathBuf {
-    let blocked = dir.path().join("not-a-directory");
-    std::fs::write(&blocked, b"not a directory").unwrap();
-    blocked.join(DATA_FILE_NAME)
 }
 
 fn test_story() -> [&'static str; story::STORY_LENGTH] {
@@ -212,7 +206,7 @@ fn failed_story_change_save_keeps_the_last_backup_current() {
     let (mut app, dir, _) = unlocked_story_app();
     let _data_dir = ScopedDataDir::set(dir.path());
     app.last_backup = Some("11/18/2026".to_owned());
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
     app.parent_unlocked = false;
     app.lock_mode = LockMode::ChangeConfirm;
     app.pending_story = Some(BACKUP_STORY);
@@ -421,7 +415,7 @@ fn a_correction_that_goes_negative_mid_ledger_asks_first() {
 fn edit_write_failure_rolls_the_ledger_back_to_disk() {
     let (mut app, dir) = app_with_entries();
     let before = app.selected_wallet().entries.clone();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.begin_entry_edit(2);
     app.draft.amount = "20.00".to_owned();
@@ -1650,7 +1644,7 @@ fn invalid_transaction_does_not_mutate_or_create_a_file() {
 #[test]
 fn add_entry_write_failure_rolls_back_and_keeps_the_draft() {
     let (mut app, dir) = test_app();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
     app.draft.kind = EntryKind::Deposit;
     app.draft.description = "Weekly allowance".to_owned();
     app.draft.amount = "$10.50".to_owned();
@@ -1676,7 +1670,7 @@ fn add_entry_write_failure_keeps_the_earlier_pending_undo() {
     let (mut app, dir) = app_with_entries();
     app.remove_latest_entry();
     assert!(app.prompts.undo().is_some());
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
     app.draft.kind = EntryKind::Deposit;
     app.draft.description = "Birthday".to_owned();
     app.draft.amount = "$5.00".to_owned();
@@ -2739,7 +2733,7 @@ fn updating_starting_balance_shifts_the_running_total_without_touching_entries()
 #[test]
 fn starting_balance_write_failure_restores_memory_and_reports_status_error() {
     let (mut app, dir) = test_app();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
     app.starting_balance_input = "20.00".to_owned();
 
     app.update_starting_balance();
@@ -2895,7 +2889,7 @@ mod weekly_allowance {
     fn a_failed_save_posts_nothing_so_the_next_unlock_posts_exactly_once() {
         let (mut app, dir) = test_app();
         let good_path = app.data_path.clone();
-        app.data_path = unwritable_data_path(&dir);
+        app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
         let status = unlock_on(&mut app, vault_with_allowance(), date(2026, 9, 23));
 
@@ -3139,7 +3133,7 @@ fn remove_latest_entry_write_failure_restores_ledger_and_undo() {
     let before_data = data_snapshot(&app);
     let before_raw = app.raw_bytes.clone();
     assert!(app.prompts.undo().is_none());
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.remove_latest_entry();
 
@@ -3162,7 +3156,7 @@ fn undo_removed_entry_write_failure_restores_ledger_and_undo() {
     let before_entries = app.selected_wallet().entries.clone();
     let before_data = data_snapshot(&app);
     let before_raw = app.raw_bytes.clone();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.undo_remove_entry();
 
@@ -3188,7 +3182,7 @@ fn undo_edited_entry_write_failure_restores_ledger_and_undo() {
     let before_entries = app.selected_wallet().entries.clone();
     let before_data = data_snapshot(&app);
     let before_raw = app.raw_bytes.clone();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.undo_remove_entry();
 
@@ -3211,7 +3205,7 @@ fn delete_selected_wallet_write_failure_restores_wallets_and_selection() {
     let before_data = data_snapshot(&app);
     let before_selected = app.selected_wallet;
     let before_raw = app.raw_bytes.clone();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.delete_selected_wallet();
 
@@ -3231,7 +3225,7 @@ fn add_child_wallet_write_failure_restores_wallets_and_selection() {
     let before_selected = app.selected_wallet;
     let before_raw = app.raw_bytes.clone();
     app.new_child_name_input = "Sam".to_owned();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.add_child_wallet();
 
@@ -3252,7 +3246,7 @@ fn rename_selected_child_write_failure_restores_name_and_filters() {
     let before_data = data_snapshot(&app);
     let before_filters = app.ledger_filters.clone();
     let before_raw = app.raw_bytes.clone();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.rename_selected_child();
 
@@ -3271,7 +3265,7 @@ fn weekly_allowance_write_failure_restores_allowance() {
     app.weekly_allowance_input = "5".to_owned();
     let before_data = data_snapshot(&app);
     let before_raw = app.raw_bytes.clone();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.save_weekly_allowance_on(today);
 
@@ -3288,7 +3282,7 @@ fn savings_goal_write_failure_restores_goal() {
     app.savings_goal_input = "120".to_owned();
     let before_data = data_snapshot(&app);
     let before_raw = app.raw_bytes.clone();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.save_savings_goal();
 
@@ -3414,7 +3408,7 @@ fn remove_edited_entry_write_failure_restores_ledger_session_draft_and_undo() {
     app.draft.description = "Half-typed".to_owned();
     app.begin_entry_edit(0);
     app.remove_edited_entry();
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.remove_edited_entry();
 
@@ -3728,7 +3722,7 @@ fn deleting_a_wallet_write_failure_keeps_the_open_correction() {
     let (mut app, dir) = three_wallets_correcting_ben();
     app.selected_wallet = 0;
     let before_data = data_snapshot(&app);
-    app.data_path = unwritable_data_path(&dir);
+    app.data_path = unwritable_vault_path(dir.path(), "not-a-directory");
 
     app.delete_selected_wallet();
 
