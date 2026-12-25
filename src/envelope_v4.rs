@@ -14,10 +14,6 @@
 //!
 //! This layout, the AAD bytes and the accepted ranges are a file format: changing them needs
 //! a new format version.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no screen uses the version 4 vault API yet")
-)]
 
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -303,12 +299,21 @@ impl Header {
     }
 }
 
+/// The number of placements the vault's Rotunda slot asks for. Checks the whole header and
+/// runs no KDF. The value is not authenticated until the vault is opened.
+pub fn rotunda_k(vault: &[u8]) -> Result<u8, VaultError> {
+    let mut input = vault;
+    Ok(Header::decode(&mut input)?
+        .slot(SlotKind::Rotunda)
+        .cred_param)
+}
+
 /// An unlocked version 4 vault: the data key and the header, reused across saves so they
 /// do not run Argon2id.
 ///
 /// This is deliberately not a `crypto::SessionCrypto`: the version 3 writer cannot take it,
 /// so a version 4 vault is never saved back as version 3.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct V4Session {
     dek: Zeroizing<[u8; KEY_LEN]>,
     header: Header,
@@ -355,6 +360,7 @@ impl V4Session {
 
     /// Opens `vault` with a Recovery Code as typed. A typo is reported before the vault is
     /// looked at.
+    #[cfg(test)]
     pub fn open_with_recovery_code(
         vault: &[u8],
         typed: &str,
@@ -378,6 +384,29 @@ impl V4Session {
         Ok(out)
     }
 
+    /// Whether `key` decrypts the contents of `vault`, whichever slots it has.
+    #[cfg(test)]
+    pub(crate) fn data_key_opens(key: &[u8; KEY_LEN], vault: &[u8]) -> bool {
+        let header = Header::decode(&mut &*vault).unwrap();
+        let session = Self {
+            dek: Zeroizing::new(*key),
+            header,
+        };
+        session.reopen(vault).is_ok()
+    }
+
+    /// The contents of a file sealed by this session, read with the key already in memory.
+    /// Runs no KDF, so it says nothing about the credentials.
+    pub fn reopen(&self, vault: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let mut input = vault;
+        let header = Header::decode(&mut input)?;
+        let payload_nonce: [u8; NONCE_LEN] = take(&mut input)?;
+        if header.encode() != self.header.encode() {
+            return Err(VaultError::Damaged);
+        }
+        unseal(&self.dek, &payload_nonce, input, &header.payload_aad()).ok_or(VaultError::Damaged)
+    }
+
     /// The same vault with its Rotunda slot rewritten for a new layout. The data key and the
     /// Recovery Code slot do not change. Runs Argon2id once.
     ///
@@ -389,13 +418,12 @@ impl V4Session {
             .map(|slot| self.with_slot(slot))
     }
 
-    /// The same vault with a newly generated Recovery Code. The data key and the Rotunda slot
-    /// do not change. Runs Argon2id once. As with `rewrap_rotunda`, `self` is left as it was.
-    pub fn reissue_recovery(&self) -> Result<(Self, RecoveryCode), VaultError> {
-        let code = RecoveryCode::generate().map_err(VaultError::System)?;
+    /// The same vault with its Recovery Code slot rewritten for `code`. The data key and the
+    /// Rotunda slot do not change. Runs Argon2id once. As with `rewrap_rotunda`, `self` is
+    /// left as it was.
+    pub fn rewrap_recovery(&self, code: &RecoveryCode) -> Result<Self, VaultError> {
         let kdf = self.header.slot(SlotKind::RecoveryCode).kdf;
-        let slot = recovery_slot(&code, kdf, &self.header.vault_id, &self.dek)?;
-        Ok((self.with_slot(slot), code))
+        recovery_slot(code, kdf, &self.header.vault_id, &self.dek).map(|slot| self.with_slot(slot))
     }
 
     /// Replaces the slot of the same kind.
@@ -492,7 +520,7 @@ pub(crate) mod tests {
         p_cost: 1,
     };
 
-    const HEADER_LEN: usize = 237;
+    pub(crate) const HEADER_LEN: usize = 237;
     const ROTUNDA_SLOT: usize = 29;
     const RECOVERY_SLOT: usize = ROTUNDA_SLOT + 104;
 
@@ -517,11 +545,11 @@ pub(crate) mod tests {
         V4Session::open(vault, SlotKind::Rotunda, canonical)
     }
 
-    fn rotunda_slot_of(vault: &[u8]) -> &[u8] {
+    pub(crate) fn rotunda_slot_of(vault: &[u8]) -> &[u8] {
         &vault[ROTUNDA_SLOT..RECOVERY_SLOT]
     }
 
-    fn recovery_slot_of(vault: &[u8]) -> &[u8] {
+    pub(crate) fn recovery_slot_of(vault: &[u8]) -> &[u8] {
         &vault[RECOVERY_SLOT..HEADER_LEN]
     }
 
@@ -605,6 +633,18 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ul_08_the_placement_count_is_read_from_the_rotunda_slot_without_a_kdf_run() {
+        let vault = test_vault();
+        let before = kdf_calls();
+        assert_eq!(rotunda_k(&vault), Ok(4));
+        let mut five = vault.clone();
+        five[ROTUNDA_SLOT + 2] = 5;
+        assert_eq!(rotunda_k(&five), Ok(5));
+        assert_eq!(rotunda_k(&vault[..100]), Err(VaultError::Format));
+        assert_eq!(kdf_calls(), before);
     }
 
     #[test]
@@ -833,7 +873,8 @@ pub(crate) mod tests {
         let vault = test_vault();
         let (plain, session) = open_rotunda(&vault, TEST_ROTUNDA).unwrap();
 
-        let (reissued_session, new_code) = session.reissue_recovery().unwrap();
+        let new_code = RecoveryCode::generate().unwrap();
+        let reissued_session = session.rewrap_recovery(&new_code).unwrap();
         let reissued = reissued_session.seal(&plain).unwrap();
 
         assert_eq!(*reissued_session.dek, *session.dek);

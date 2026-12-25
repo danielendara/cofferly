@@ -1,10 +1,14 @@
 //! Maintainer screenshot capture for README / docs.
 //!
 //! ```text
-//! COFFERLY_CAPTURE=story-unlock,wallet,settings,story-setup \
+//! COFFERLY_CAPTURE=story-unlock,wallet,settings,story-setup,rotunda-unlock \
 //! COFFERLY_CAPTURE_DIR=docs/screenshots \
 //! COFFERLY_DATA_DIR=/tmp/cofferly-capture \
 //! cargo run --release
+//!
+//! `rotunda-unlock` shows the 3D view where the renderer is in use and prints frame times.
+//! Elsewhere, including on a software adapter, it shows the 2.5D view.
+//! `COFFERLY_ROTUNDA_RENDERER=gpu` or `=painter` picks one of the two.
 //!
 //! `recovery-card` is an alias for `story-setup`. Run one target per process.
 //! ```
@@ -23,8 +27,13 @@ use eframe::egui::{self, ColorImage};
 
 use crate::crypto::{self, SessionCrypto};
 use crate::data::{AppData, Entry, EntryKind, Wallet, WeeklyAllowance};
+use crate::envelope_v4::V4Session;
 use crate::io;
+use crate::kdf::KDF_FLOOR;
 use crate::money::format_money_input;
+use crate::recovery_code::RecoveryCode;
+use crate::rotunda::{self, Marks, PedestalId};
+use crate::rotunda_unlock::RotundaUnlock;
 use crate::story::{self, STORY_LENGTH};
 use crate::{CofferlyApp, LockMode, Status};
 
@@ -36,6 +45,7 @@ pub(crate) enum CaptureTarget {
     Wallet,
     Settings,
     StorySetup,
+    RotundaUnlock,
 }
 
 impl CaptureTarget {
@@ -45,6 +55,7 @@ impl CaptureTarget {
             "wallet" | "ledger" => Some(Self::Wallet),
             "settings" => Some(Self::Settings),
             "story-setup" | "recovery-card" | "setup" => Some(Self::StorySetup),
+            "rotunda-unlock" | "rotunda" => Some(Self::RotundaUnlock),
             _ => None,
         }
     }
@@ -55,6 +66,7 @@ impl CaptureTarget {
             Self::Wallet => "cofferly-wallet-screen.png",
             Self::Settings => "cofferly-settings-screen.png",
             Self::StorySetup => "cofferly-story-setup.png",
+            Self::RotundaUnlock => "cofferly-rotunda-unlock.png",
         }
     }
 }
@@ -101,7 +113,7 @@ impl CaptureSession {
                 queue.push_back(target);
             } else if !part.trim().is_empty() {
                 eprintln!(
-                    "COFFERLY_CAPTURE: unknown target '{part}' (use story-unlock,wallet,settings,story-setup)"
+                    "COFFERLY_CAPTURE: unknown target '{part}' (use story-unlock,wallet,settings,story-setup,rotunda-unlock)"
                 );
             }
         }
@@ -147,6 +159,9 @@ impl CaptureSession {
 
         self.frames_on_target = self.frames_on_target.saturating_add(1);
         if !self.waiting_for_shot && self.frames_on_target >= 5 {
+            if self.current == Some(CaptureTarget::RotundaUnlock) {
+                report_chamber(app);
+            }
             let slot = Arc::clone(&self.pending_shot);
             let repaint_ctx = ctx.clone();
             ctx.request_screenshot(move |image| {
@@ -198,6 +213,7 @@ pub(crate) fn prepare_target(app: &mut CofferlyApp, target: CaptureTarget) {
         CaptureTarget::Wallet => prepare_wallet(app, false),
         CaptureTarget::Settings => prepare_wallet(app, true),
         CaptureTarget::StorySetup => prepare_story_setup(app),
+        CaptureTarget::RotundaUnlock => prepare_rotunda_unlock(app),
     }
     app.ledger_cache = None;
     app.last_interaction = std::time::Instant::now();
@@ -319,16 +335,69 @@ fn prepare_story_unlock(app: &mut CofferlyApp) {
     app.status = Status::info("Choose your Coffer Story to unlock Cofferly.");
 }
 
+/// A locked demo vault with a random key, and three objects placed that are not part of it.
+fn prepare_rotunda_unlock(app: &mut CofferlyApp) {
+    let data = demo_app_data();
+    let layout = rotunda::generate(rotunda::K_DEFAULT).expect("demo layout");
+    let code = RecoveryCode::generate().expect("demo code");
+    let session = V4Session::create(
+        &layout.canonical().expect("demo layout encodes"),
+        &code,
+        KDF_FLOOR,
+    )
+    .expect("demo session");
+    let plain = serde_json::to_vec(&data).expect("demo data serializes");
+    let vault = session.seal(&plain).expect("demo encrypt");
+    io::save_encrypted_bytes(&app.data_path, &vault).expect("demo write vault");
+
+    reset_capture_demo_shell(app, data);
+    app.session = None;
+    app.lock_mode = LockMode::RotundaUnlock;
+    app.pending_story = None;
+    app.rotunda = Some(RotundaUnlock::for_vault(&vault).expect("demo entry screen"));
+    app.raw_bytes = Some(vault);
+    for (pedestal, id) in [(3, "sun"), (7, "book"), (2, "hat")] {
+        let pedestal = PedestalId::new(pedestal).expect("demo pedestal");
+        app.place_object(pedestal, id);
+    }
+    if let Some(screen) = app.rotunda.as_mut() {
+        // One alcove out of twelve.
+        screen.face(5461);
+        screen.focus_next = None;
+    }
+    app.status = Status::info("Place your objects to unlock Cofferly.");
+}
+
+/// Says which view is on screen and how fast the 3D one is at its size and at its largest.
+fn report_chamber(app: &CofferlyApp) {
+    let (Some(chamber), Some(screen)) = (&app.chamber, &app.rotunda) else {
+        eprintln!("COFFERLY_CAPTURE: no 3D renderer; showing the 2.5D view");
+        return;
+    };
+    if let Some(reason) = chamber.failure() {
+        eprintln!("COFFERLY_CAPTURE: 3D renderer failed, showing the 2.5D view: {reason}");
+        return;
+    }
+    for size in [egui::vec2(558.0, 330.0), egui::vec2(1576.0, 888.0)] {
+        let camera = screen.camera_for(size);
+        match chamber.measure(|| screen.chamber_frame(&camera, size, Marks::default())) {
+            Ok(times) => eprintln!("COFFERLY_CAPTURE: {times}"),
+            Err(err) => eprintln!("COFFERLY_CAPTURE: no frame times: {err}"),
+        }
+    }
+}
+
 fn prepare_wallet(app: &mut CofferlyApp, show_settings: bool) {
     let data = demo_app_data();
     let session = persist_demo(app, &data);
 
     reset_capture_demo_shell(app, data);
-    app.session = Some(session);
+    app.session = Some(session.into());
     app.parent_unlocked = true;
     app.lock_mode = LockMode::Story;
     app.pending_story = None;
     app.show_settings = show_settings;
+    app.upgrade_card_dismissed = true;
     app.prompts.dismiss_delete_wallet();
     app.status = Status::info("Parent mode unlocked.");
     app.starting_balance_input = format_money_input(app.data.wallets[1].starting_balance_cents);
@@ -376,6 +445,10 @@ mod tests {
         assert_eq!(
             CaptureTarget::parse("story-unlock"),
             Some(CaptureTarget::StoryUnlock)
+        );
+        assert_eq!(
+            CaptureTarget::parse("rotunda-unlock").map(CaptureTarget::file_name),
+            Some("cofferly-rotunda-unlock.png")
         );
         assert!(CaptureTarget::parse("not-a-screen").is_none());
     }

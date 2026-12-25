@@ -11,6 +11,9 @@ use egui_kittest::Harness;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "rotunda_ui_tests.rs"]
+mod rotunda_unlock_journeys;
+
 /// Accessible name of the empty description field (it embeds the length).
 const DESCRIPTION_EMPTY: &str = "What was it for? 0 of 100 characters";
 
@@ -19,6 +22,14 @@ type AppHarness = Harness<'static, CofferlyApp>;
 /// Builds the app via `CofferlyApp::new` (as `main` does). `COFFERLY_DATA_DIR`
 /// must already point at a temp dir (hold a `ScopedDataDir` for the journey).
 fn harness() -> AppHarness {
+    let mut harness = chamber_harness();
+    // Most Rotunda journeys drive every pedestal's row, so they start on the list.
+    harness.state_mut().list_view = true;
+    harness
+}
+
+/// `harness` with the views left as the app chooses them.
+fn chamber_harness() -> AppHarness {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1080.0, 720.0))
         .build_eframe(|cc| CofferlyApp::new(cc));
@@ -82,8 +93,11 @@ fn type_into(harness: &mut AppHarness, role: Role, label: &str, text: &str) {
     harness.step();
 }
 
-/// Completes first-run Coffer Story setup; returns the generated story.
+/// Creates a Coffer Story vault through the app's own screens; returns the generated story.
+/// A first run sets up a Rotunda vault, so this starts at the story screen by hand.
 fn first_run_setup(harness: &mut AppHarness) -> [&'static str; story::STORY_LENGTH] {
+    harness.state_mut().lock_mode = LockMode::SetupReveal;
+    harness.run();
     assert!(has_label(harness, "Your new Coffer Story"));
     let story = harness.state().pending_story.expect("generated story");
     click(harness, "I wrote it down — continue");
@@ -307,14 +321,14 @@ fn journey_failed_save_rolls_back_the_entry_and_keeps_the_draft() {
     let mut h = harness();
     first_run_setup(&mut h);
 
-    // Make the vault path unwritable on every OS: move the data dir aside and
-    // put a regular file where the directory was (parent-is-a-file).
-    let data_dir = dir.path().join("Cofferly");
-    let saved_dir = dir.path().join("Cofferly.saved");
-    let saved_vault = saved_dir.join("vault.cofferly");
-    std::fs::rename(&data_dir, &saved_dir).unwrap();
-    std::fs::write(&data_dir, b"not a directory").unwrap();
-    let vault_before = std::fs::read(&saved_vault).unwrap();
+    let vault_path = vault_path(&dir);
+    let vault_before = std::fs::read(&vault_path).unwrap();
+    // A directory where the vault file should be: reading it fails the same way on every
+    // platform, and the data dir is left alone (Windows cannot rename a folder that holds
+    // the open vault lock file).
+    let blocked_target = dir.path().join("blocked-vault-target");
+    std::fs::create_dir(&blocked_target).unwrap();
+    h.state_mut().data_path = blocked_target;
 
     record_snack_spend(&mut h);
 
@@ -337,5 +351,5 @@ fn journey_failed_save_rolls_back_the_entry_and_keeps_the_draft() {
         Some("5.00"),
         "amount draft is still in the form"
     );
-    assert_eq!(std::fs::read(&saved_vault).unwrap(), vault_before);
+    assert_eq!(std::fs::read(&vault_path).unwrap(), vault_before);
 }

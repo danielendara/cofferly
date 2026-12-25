@@ -74,9 +74,13 @@ Before announcing a release, review [GITHUB_SETTINGS.md](GITHUB_SETTINGS.md).
 Before publishing, open Cofferly and verify:
 
 - The app launches as `Cofferly`.
-- Coffer Story setup appears first, generates six objects, and requires confirmation from a shuffled grid.
-- Restart after setup and unlock with the same Coffer Story.
-- A legacy v2 PIN file opens the Legacy PIN screen and migrates only after Coffer Story confirmation.
+- A first run offers Coffer Rotunda setup and saves nothing until the layout is entered from memory and the Recovery Code is typed back.
+- Restart after setup and unlock with the same layout, then with the Recovery Code.
+- A Coffer Story vault shows the upgrade card after unlock; **Not now** hides it until the next launch, and **Settings → Coffer Story → Upgrade…** stays.
+- A completed upgrade opens with the new layout and Recovery Code and keeps `vault.pre-v4-<timestamp>.cofferly`; that copy is offered for removal in Settings only after a later unlock with the layout.
+- A legacy v2 PIN file opens the Legacy PIN screen and migrates to the Rotunda only after both confirmations; **Cancel migration** returns to the PIN screen with the file unchanged.
+- A second Cofferly started on the same data folder says it is already open and cannot unlock or save.
+- The previous release opens an upgraded vault as "unsupported format" with changes disabled, and leaves the file untouched.
 - Both default child wallets are visible.
 - Settings opens from the top bar.
 - The selected wallet can be renamed.
@@ -99,14 +103,14 @@ Before publishing, open Cofferly and verify:
 - Printed pages show `Printed MM/DD/YYYY` under each balance, and the browser tab title includes that date.
 - Export this wallet CSV and Export all wallets CSV open a local spreadsheet file (no `$` in amounts).
 - Back up vault writes a verified `Cofferly-backup-YYYY-MM-DD.cofferly` and shows Last backup in Settings.
-- Restore from backup previews wallets, confirms before replace, and keeps `vault.pre-restore-<timestamp>.cofferly`.
+- Restore from backup accepts Rotunda and Coffer Story backups, previews wallets, confirms before replace, and keeps `vault.pre-restore-<timestamp>.cofferly`.
 - The date field defaults to today; a past date is accepted; a future date is rejected.
 - Remove latest entry removes the newest-dated row when the ledger is backdated.
 - Settings shows the Cofferly version next to the save reminder.
 - Starting-balance Save stays disabled until the opening amount actually changes.
 - Parent mode shows a quiet “Locks in …” countdown in the last two minutes of inactivity.
 - The first two wrong Coffer Story (or PIN) attempts do not start a cooldown; a third does.
-- **Remove last** (undoes the most recent pick) and Cancel/Back work during story setup and story change.
+- **Remove last** (undoes the most recent pick) and Cancel/Back work during a story change.
 - Already-picked story objects are greyed out and ignored.
-- Print recovery card opens a local HTML card during story setup.
+- Print recovery card opens a local HTML card during Rotunda setup (Recovery Code only) and during a story change.
 - With three or more wallets, the selected wallet is the same after restart.

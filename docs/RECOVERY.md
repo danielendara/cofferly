@@ -16,7 +16,7 @@ gh release edit v0.2.0 -R danielendara/cofferly --latest                      # 
 # or: gh release delete v0.4.0 -R danielendara/cofferly --cleanup-tag
 ```
 Docs: https://cli.github.com/manual/gh_release_edit. Then tell users to reinstall the previous good build (check GitHub **Latest** for the current download).
-- **Data:** local encrypted `vault.cofferly` in the user's app-data folder. In-app **Settings → Backup** makes a verified copy, and restore keeps `vault.pre-restore-<ts>.cofferly`. Risk: whether an older build can open a vault written by a newer one (for example after savings goals or weekly allowance) is **UNVERIFIED**, so tell users to back up before a downgrade.
+- **Data:** local encrypted `vault.cofferly` in the user's app-data folder. In-app **Settings → Backup** makes a verified copy, and restore keeps `vault.pre-restore-<ts>.cofferly`. Risk: whether an older build can open a vault written by a newer one (for example after savings goals or weekly allowance) is **UNVERIFIED**, so tell users to back up before a downgrade. A 0.4.0 build cannot open a Coffer Rotunda vault: it reports an unsupported format, disables changes and leaves the file untouched. The `vault.pre-v4-<ts>.cofferly` copy kept by the upgrade does open there, without later changes.
 - **Health check:** `gh release view -R danielendara/cofferly --json tagName,assets --jq '.tagName, .assets[].name'` → the expected tag and assets. GitHub Actions runs on this repo.
 
 ### Known gaps (est.)

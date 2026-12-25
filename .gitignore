@@ -10,6 +10,8 @@
 # Local family vaults and env files — never commit
 vault.cofferly
 **/vault.cofferly
+vault.pre-*.cofferly
+vault.cofferly.lock
 data.json
 **/data.json
 .env

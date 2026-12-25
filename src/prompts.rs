@@ -20,6 +20,8 @@ pub(crate) struct Prompts {
     remove_edited: Option<usize>,
     /// A backup destination that already exists, awaiting "Replace".
     backup_overwrite: Option<PathBuf>,
+    /// Settings "Remove the pre-upgrade copy" awaiting its confirm click.
+    remove_pre_v4: bool,
     /// The single pending undo (a removal or a correction).
     undo: Option<PendingUndo>,
 }
@@ -39,9 +41,10 @@ impl Prompts {
         self.undo = None;
     }
 
-    /// Opening Settings: stale delete and backup-overwrite confirms only.
+    /// Opening Settings: stale delete, copy-removal and backup-overwrite confirms only.
     pub(crate) fn dismiss_for_settings_open(&mut self) {
         self.delete_wallet = false;
+        self.remove_pre_v4 = false;
         self.backup_overwrite = None;
     }
 
@@ -104,6 +107,17 @@ impl Prompts {
     }
     pub(crate) fn dismiss_backup_overwrite(&mut self) {
         self.backup_overwrite = None;
+    }
+
+    // Remove the pre-upgrade copy.
+    pub(crate) fn remove_pre_v4_pending(&self) -> bool {
+        self.remove_pre_v4
+    }
+    pub(crate) fn arm_remove_pre_v4(&mut self) {
+        self.remove_pre_v4 = true;
+    }
+    pub(crate) fn dismiss_remove_pre_v4(&mut self) {
+        self.remove_pre_v4 = false;
     }
 
     // Undo.

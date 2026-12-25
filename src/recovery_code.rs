@@ -3,10 +3,6 @@
 //! The entropy is read as one big-endian 128-bit integer. It is written as 26 base32
 //! symbols, most significant first (so the first is at most `7`), then one mod-37 check
 //! symbol, and grouped as `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XC`.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no screen uses the version 4 vault API yet")
-)]
 
 use std::fmt;
 use zeroize::Zeroizing;
@@ -24,6 +20,8 @@ const ALPHABET: &[u8; 37] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ*~$=U";
 /// Domain separator of the KDF input. Part of the file format.
 const CANONICAL_PREFIX: &str = "coffer-recovery-v1:";
 
+/// Wiped on drop.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecoveryCode {
     entropy: Zeroizing<[u8; ENTROPY_LEN as usize]>,
 }

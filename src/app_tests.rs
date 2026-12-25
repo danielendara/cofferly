@@ -13,6 +13,12 @@ use tempfile::{tempdir, TempDir};
 fn test_app() -> (CofferlyApp, TempDir) {
     let dir = tempdir().unwrap();
     let app = CofferlyApp {
+        chamber: None,
+        forced_view: None,
+        adapter: None,
+        simple_view: false,
+        capsule_texture: None,
+        list_view: false,
         data: default_app_data(),
         raw_bytes: None,
         session: None,
@@ -35,9 +41,19 @@ fn test_app() -> (CofferlyApp, TempDir) {
         pending_story: None,
         story_selections: Vec::new(),
         display_order: story::CATALOG.iter().map(|(id, _)| *id).collect(),
+        rotunda: None,
+        unlock_epoch: 0,
+        enrollment: None,
+        layout_budget: LayoutBudget::default(),
+        calibration: None,
+        close_deferred: false,
         story_icon_textures: HashMap::new(),
         parent_unlocked: true,
         save_enabled: true,
+        open_elsewhere: false,
+        _vault_lock: None,
+        upgrade_card_dismissed: false,
+        removable_pre_v4_copies: Vec::new(),
         previous_data_backup_preserved: false,
         status: Status::info(String::new()),
         data_path: dir.path().join(DATA_FILE_NAME),
@@ -58,6 +74,7 @@ fn test_app() -> (CofferlyApp, TempDir) {
         temp_artifact_paths: Vec::new(),
         last_backup: None,
         last_backup_predates_story: false,
+        last_backup_predates_credential: false,
         restore: None,
     };
     (app, dir)
@@ -152,52 +169,6 @@ fn all_six_story_selections_remain_visible_while_unlocking() {
 }
 
 #[test]
-fn legacy_pin_migration_preserves_data_and_rejects_the_old_pin() {
-    let (mut app, dir) = test_app();
-    let _data_dir = ScopedDataDir::set(dir.path());
-    app.last_backup = Some("11/18/2026".to_owned());
-    let mut legacy_data = default_app_data();
-    legacy_data.wallets[0].child_name = "Kept through migration".to_owned();
-    let mut legacy_session = None;
-    let mut raw = crypto::encrypt(
-        &serde_json::to_vec(&legacy_data).unwrap(),
-        "1234",
-        &mut legacy_session,
-    )
-    .unwrap();
-    raw[0] = crypto::LEGACY_PIN_VERSION;
-    std::fs::write(&app.data_path, &raw).unwrap();
-    app.raw_bytes = Some(raw);
-    app.parent_unlocked = false;
-    app.lock_mode = LockMode::LegacyPin;
-    app.pin_digits = ["1".into(), "2".into(), "3".into(), "4".into()];
-
-    app.unlock_parent_sync();
-
-    assert_eq!(app.lock_mode, LockMode::MigrateReveal);
-    assert!(!app.parent_unlocked);
-    let selected = test_story();
-    app.pending_story = Some(selected);
-    app.lock_mode = LockMode::MigrateConfirm;
-    app.story_selections = selected.into();
-    app.submit_story();
-    finish_background_work(&mut app);
-
-    assert!(app.last_backup_predates_story);
-    assert!(app
-        .status
-        .text
-        .contains("Make a fresh backup in Settings → Backup."));
-    let migrated = std::fs::read(&app.data_path).unwrap();
-    assert_eq!(migrated[0], crypto::STORY_VERSION);
-    assert!(crypto::decrypt(&migrated, "1234").is_err());
-    let secret = story::encode(&selected).unwrap();
-    let (plain, _) = crypto::decrypt(&migrated, &secret).unwrap();
-    let loaded = serde_json::from_slice::<AppData>(&plain).unwrap();
-    assert_eq!(loaded.wallets[0].child_name, "Kept through migration");
-}
-
-#[test]
 fn changing_story_rewraps_the_existing_data_key() {
     let (mut app, dir) = test_app();
     let _data_dir = ScopedDataDir::set(dir.path());
@@ -214,7 +185,7 @@ fn changing_story_rewraps_the_existing_data_key() {
     std::fs::write(&app.data_path, &original).unwrap();
     let (_, session) = crypto::decrypt(&original, &old_secret).unwrap();
     app.raw_bytes = Some(original);
-    app.session = Some(session);
+    app.session = Some(session.into());
     app.parent_unlocked = false;
     app.lock_mode = LockMode::ChangeConfirm;
     let replacement = ["crown", "diamond", "drum", "feather", "fish", "flower"];
@@ -256,47 +227,6 @@ fn failed_story_change_save_keeps_the_last_backup_current() {
         .starts_with("Could not save the new Coffer Story:"));
     assert_eq!(app.last_backup.as_deref(), Some("11/18/2026"));
     assert!(!app.last_backup_predates_story);
-}
-
-#[cfg(unix)]
-#[test]
-fn failed_legacy_migration_write_leaves_the_original_v2_file_recoverable() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (mut app, dir) = test_app();
-    let mut session = None;
-    let mut original = crypto::encrypt(
-        &serde_json::to_vec(&default_app_data()).unwrap(),
-        "1234",
-        &mut session,
-    )
-    .unwrap();
-    original[0] = crypto::LEGACY_PIN_VERSION;
-    std::fs::write(&app.data_path, &original).unwrap();
-    app.raw_bytes = Some(original.clone());
-    app.parent_unlocked = false;
-    app.lock_mode = LockMode::LegacyPin;
-    app.pin_digits = ["1".into(), "2".into(), "3".into(), "4".into()];
-    app.unlock_parent_sync();
-    let selected = test_story();
-    app.pending_story = Some(selected);
-    app.lock_mode = LockMode::MigrateConfirm;
-    app.story_selections = selected.into();
-
-    let original_permissions = std::fs::metadata(dir.path()).unwrap().permissions();
-    let mut readonly = original_permissions.clone();
-    readonly.set_mode(0o500);
-    std::fs::set_permissions(dir.path(), readonly).unwrap();
-    app.submit_story();
-    finish_background_work(&mut app);
-    std::fs::set_permissions(dir.path(), original_permissions).unwrap();
-
-    let after_failure = std::fs::read(&app.data_path).unwrap();
-    assert_eq!(after_failure, original);
-    assert!(crypto::decrypt(&after_failure, "1234").is_ok());
-    assert!(!app.parent_unlocked);
-    assert!(app.session.is_none());
-    assert_eq!(app.lock_mode, LockMode::LegacyPin);
 }
 
 #[test]
@@ -745,34 +675,10 @@ fn cancel_story_change_restores_unlocked_parent_mode_without_touching_the_vault(
 }
 
 #[test]
-fn cancel_story_migration_drops_the_session_and_returns_to_legacy_pin() {
-    let (mut app, _dir) = test_app();
-    let old_story = test_story();
-    let secret = story::encode(&old_story).unwrap();
-    let mut session = None;
-    crypto::encrypt(
-        &serde_json::to_vec(&default_app_data()).unwrap(),
-        &secret,
-        &mut session,
-    )
-    .unwrap();
-    app.lock_mode = LockMode::MigrateConfirm;
-    app.session = session;
-    app.pending_story = Some(test_story());
-
-    app.cancel_story_migration();
-
-    assert_eq!(app.lock_mode, LockMode::LegacyPin);
-    assert!(app.session.is_none());
-    assert!(app.pending_story.is_none());
-}
-
-#[test]
 fn back_to_story_reveal_returns_to_the_matching_reveal_mode() {
     let (mut app, _dir) = test_app();
     for (confirm, reveal) in [
         (LockMode::SetupConfirm, LockMode::SetupReveal),
-        (LockMode::MigrateConfirm, LockMode::MigrateReveal),
         (LockMode::ChangeConfirm, LockMode::ChangeReveal),
     ] {
         app.lock_mode = confirm;
@@ -850,7 +756,7 @@ fn unlocked_story_app() -> (CofferlyApp, TempDir, Vec<u8>) {
         crypto::decrypt(&current, &story::encode(&test_story()).unwrap()).unwrap();
     app.data = serde_json::from_slice(&plain).unwrap();
     app.raw_bytes = Some(current.clone());
-    app.session = Some(session);
+    app.session = Some(session.into());
     (app, dir, current)
 }
 
@@ -1084,6 +990,7 @@ fn last_backup_warning_persists_through_relaunch() {
     let _data_dir = ScopedDataDir::set(dir.path());
     app.last_backup = Some("2026-09-03".to_owned());
     app.last_backup_predates_story = true;
+    app.last_backup_predates_credential = true;
     let mut storage = FakeStorage::default();
 
     app.save(&mut storage);
@@ -1093,6 +1000,7 @@ fn last_backup_warning_persists_through_relaunch() {
     let relaunched = CofferlyApp::new(&cc);
     assert_eq!(relaunched.last_backup.as_deref(), Some("2026-09-03"));
     assert!(relaunched.last_backup_predates_story);
+    assert!(relaunched.last_backup_predates_credential);
 }
 
 #[test]
@@ -1107,6 +1015,7 @@ fn older_ui_state_restores_backup_date_without_a_warning() {
     let restored = restore_ui_state(Some(&storage), 1);
     assert_eq!(restored.last_backup_date.as_deref(), Some("11/18/2026"));
     assert!(!restored.last_backup_predates_story);
+    assert!(!restored.last_backup_predates_credential);
 }
 
 #[test]
@@ -1420,6 +1329,8 @@ fn restarting_with_more_than_two_wallets_keeps_the_previously_selected_wallet() 
             last_entry_kind: EntryKind::default(),
             last_backup: None,
             last_backup_predates_story: false,
+            last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
     let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -1537,6 +1448,18 @@ fn last_entry_kind_persists_through_save() {
 }
 
 #[test]
+fn simple_view_persists_through_save_and_restores() {
+    let (mut app, _dir) = test_app();
+    app.simple_view = true;
+
+    let mut storage = FakeStorage::default();
+    eframe::App::save(&mut app, &mut storage);
+
+    assert!(restore_ui_state(Some(&storage), 1).simple_view);
+    assert!(!restore_ui_state(None, 1).simple_view);
+}
+
+#[test]
 fn last_entry_kind_restores_into_a_fresh_draft_on_construction() {
     let dir = tempdir().unwrap();
     let _data_dir = ScopedDataDir::set(dir.path());
@@ -1554,6 +1477,8 @@ fn last_entry_kind_restores_into_a_fresh_draft_on_construction() {
             last_entry_kind: EntryKind::Deposit,
             last_backup: None,
             last_backup_predates_story: false,
+            last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
     let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -1682,6 +1607,8 @@ fn ui_state_without_last_entry_kind_field_still_loads_and_defaults_to_deduction(
             last_entry_kind: EntryKind::Deposit,
             last_backup: None,
             last_backup_predates_story: false,
+            last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
 
@@ -3026,7 +2953,7 @@ mod weekly_allowance {
     fn settings_turn_on_with_todays_weekday_change_amount_and_turn_off() {
         let (mut app, _dir) = test_app();
         app.parent_unlocked = true;
-        app.session = Some(SessionCrypto::establish(SECRET).unwrap());
+        app.session = Some(SessionCrypto::establish(SECRET).unwrap().into());
         app.prefill_settings_from_selected();
         assert_eq!(app.weekly_allowance_input, "");
         assert!(
@@ -3102,7 +3029,7 @@ mod savings_goal {
     fn unlocked() -> (CofferlyApp, TempDir) {
         let (mut app, dir) = test_app();
         app.parent_unlocked = true;
-        app.session = Some(SessionCrypto::establish(SECRET).unwrap());
+        app.session = Some(SessionCrypto::establish(SECRET).unwrap().into());
         app.prefill_settings_from_selected();
         (app, dir)
     }
@@ -3534,6 +3461,8 @@ fn relaunch_restores_wallet_by_index_and_starts_ledger_filters_empty() {
             last_entry_kind: EntryKind::default(),
             last_backup: None,
             last_backup_predates_story: false,
+            last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
     let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -3564,6 +3493,8 @@ fn restore_ui_state_clamps_selected_wallet_to_the_last_wallet() {
             last_entry_kind: EntryKind::Deposit,
             last_backup: Some("2026-01-02".to_owned()),
             last_backup_predates_story: false,
+            last_backup_predates_credential: false,
+            simple_view: false,
         },
     );
 

@@ -1,3 +1,7 @@
 Twemoji graphics are Copyright 2020 Twitter, Inc and other contributors.
 Licensed under CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/
 Source: https://github.com/twitter/twemoji (Twemoji 14.1.2, 72x72 PNG assets).
+
+Modifications: the PNG files in this directory are unmodified. In the Coffer Rotunda 3D chamber,
+Cofferly draws each icon on a dark disc with a teal rim and tints it amber while its pedestal is
+hovered or focused.
