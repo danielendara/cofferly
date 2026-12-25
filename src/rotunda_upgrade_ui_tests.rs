@@ -3,6 +3,7 @@
 //! with the id of the behaviour they cover.
 use super::*;
 use crate::kdf::Calibration;
+use crate::test_support::directory_as_vault_path;
 
 const PIN: &str = "2468";
 const STORY: [&str; story::STORY_LENGTH] =
@@ -353,10 +354,10 @@ fn a_failed_upgrade_keeps_the_vault_and_the_last_step_can_be_repeated() {
     let mut j = Journey::unlocked_v3("failed upgrade");
     let before = j.on_disk();
     j.click("Upgrade now");
-    // A directory where the vault should be: unreadable on every platform.
-    let unreadable = j.dir.path().join("a-directory");
-    std::fs::create_dir(&unreadable).unwrap();
-    let real = std::mem::replace(&mut j.h.state_mut().data_path, unreadable);
+    let real = std::mem::replace(
+        &mut j.h.state_mut().data_path,
+        directory_as_vault_path(j.dir.path(), "a-directory"),
+    );
     let keys = j.set_up_new_keys();
     j.finish();
     assert!(j.status_text().contains("The vault file was not changed."));

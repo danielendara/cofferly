@@ -1,5 +1,26 @@
 //! Shared test-only helpers.
 
+use std::path::{Path, PathBuf};
+
+/// Creates a directory at `data_dir.join(name)` and returns that path for use as
+/// `data_path` when the vault must become unusable *after* it already exists.
+/// A plain file at that location reads differently on Windows than on Unix (often
+/// “vault vanished”), so use a directory when save/load should fail consistently.
+pub(crate) fn directory_as_vault_path(data_dir: &Path, name: &str) -> PathBuf {
+    let path = data_dir.join(name);
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
+/// Returns a vault path whose parent path is a plain file, so the first write fails
+/// when creating the parent directory. For write-time failures only — not when the
+/// vault file already exists and must become unreadable; use [`directory_as_vault_path`].
+pub(crate) fn unwritable_vault_path(data_dir: &Path, blocked_parent_name: &str) -> PathBuf {
+    let blocked = data_dir.join(blocked_parent_name);
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    blocked.join(crate::DATA_FILE_NAME)
+}
+
 /// Serializes every reader/writer of `COFFERLY_DATA_DIR` so parallel tests
 /// cannot overwrite each other's data dir.
 static COFFERLY_DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

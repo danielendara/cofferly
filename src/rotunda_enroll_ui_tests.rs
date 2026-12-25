@@ -5,6 +5,7 @@ use crate::envelope_v4::tests::{recovery_slot_of, rotunda_slot_of, HEADER_LEN};
 use crate::io::{VaultWriteError, WriteStep, STEP_HOOK};
 use crate::kdf::{Calibration, KDF_FLOOR};
 use crate::rotunda_enroll::EnrollmentWrite;
+use crate::test_support::{directory_as_vault_path, unwritable_vault_path};
 use egui::ViewportCommand;
 
 type LayoutLabels = Vec<(String, &'static str)>;
@@ -408,9 +409,10 @@ fn en_07_cancelling_at_the_last_step_leaves_no_key_and_no_file() {
 #[test]
 fn en_08_a_failed_first_write_leaves_no_vault_and_can_be_repeated() {
     let (mut j, canonical, code) = Journey::at_recovery_confirm("EN-08");
-    let blocked = j.dir.path().join("not-a-directory");
-    std::fs::write(&blocked, b"").unwrap();
-    let real_path = std::mem::replace(&mut j.h.state_mut().data_path, blocked.join(DATA_FILE_NAME));
+    let real_path = std::mem::replace(
+        &mut j.h.state_mut().data_path,
+        unwritable_vault_path(j.dir.path(), "not-a-directory"),
+    );
     type_recovery_code(&mut j, &code);
     j.finish();
     assert!(j.status().ends_with(RETRY_HINT), "{}", j.status());
@@ -562,12 +564,10 @@ fn rc_03_after_a_failed_save_the_layout_can_be_confirmed_again() {
     let mut j = Journey::after_recovery_unlock("RC-03");
     let layout = j.shown_layout();
     j.click("I know it — continue");
-    // A directory where the vault file should be: reading it fails the same way on every
-    // platform, unlike a path under a plain file (not found on Windows, which reads as
-    // "the vault vanished").
-    let unreadable = j.dir.path().join("a-directory");
-    std::fs::create_dir(&unreadable).unwrap();
-    let real_path = std::mem::replace(&mut j.h.state_mut().data_path, unreadable);
+    let real_path = std::mem::replace(
+        &mut j.h.state_mut().data_path,
+        directory_as_vault_path(j.dir.path(), "a-directory"),
+    );
     j.enter(&layout);
     j.finish();
     assert!(j.status().ends_with(RETRY_HINT), "{}", j.status());

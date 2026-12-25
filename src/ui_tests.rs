@@ -3,7 +3,7 @@
 //! label (or key events). The app is built by the same constructor `main` uses,
 //! against an empty temp data dir (the first-run path); fixtures only.
 use super::*;
-use crate::test_support::ScopedDataDir;
+use crate::test_support::{directory_as_vault_path, ScopedDataDir};
 use crate::theme::WALLET_PICKER_WIDTH;
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
@@ -323,12 +323,7 @@ fn journey_failed_save_rolls_back_the_entry_and_keeps_the_draft() {
 
     let vault_path = vault_path(&dir);
     let vault_before = std::fs::read(&vault_path).unwrap();
-    // A directory where the vault file should be: reading it fails the same way on every
-    // platform, and the data dir is left alone (Windows cannot rename a folder that holds
-    // the open vault lock file).
-    let blocked_target = dir.path().join("blocked-vault-target");
-    std::fs::create_dir(&blocked_target).unwrap();
-    h.state_mut().data_path = blocked_target;
+    h.state_mut().data_path = directory_as_vault_path(dir.path(), "blocked-vault-target");
 
     record_snack_spend(&mut h);
 
