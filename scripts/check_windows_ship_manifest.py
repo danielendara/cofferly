@@ -29,6 +29,20 @@ COPY_DOCS_RECURSE_RE = re.compile(
 START_HERE_RE = re.compile(
     r'Set-Content\s+-LiteralPath\s+\(Join-Path\s+\$packageDir\s+"START-HERE\.txt"\)'
 )
+# The only accepted writer: a double-quoted here-string piped into Set-Content.
+# The body cannot run past a line starting with "@, and nothing may follow the path.
+START_HERE_HEREDOC_RE = re.compile(
+    r'@"[ \t]*\r?\n((?:(?!^"@).)*?)^"@[ \t]*\|[ \t]*'
+    r'Set-Content[ \t]+-LiteralPath[ \t]+\(Join-Path[ \t]+\$packageDir[ \t]+"START-HERE\.txt"\)'
+    r'[ \t\r]*$',
+    re.DOTALL | re.MULTILINE,
+)
+START_HERE_NAME_RE = re.compile(r"START-HERE\.txt", re.IGNORECASE)
+START_HERE_CANONICAL_FORM = (
+    '@"<newline>...body...<newline>"@ | Set-Content -LiteralPath '
+    '(Join-Path $packageDir "START-HERE.txt")'
+)
+RETIRED_START_HERE_RE = re.compile(r"six-object", re.IGNORECASE)
 
 ISS_FILES_LINE_RE = re.compile(
     r'^Source:\s*"(?P<src>[^"]+)";\s*DestDir:\s*"(?P<dest>[^"]+)";\s*Flags:\s*(?P<flags>.*)$'
@@ -120,6 +134,38 @@ def paths_from_cofferly_iss(text: str) -> set[str]:
     return paths
 
 
+def check_start_here_copy(text: str) -> list[str]:
+    """Require exactly one canonical START-HERE.txt writer; reject anything else."""
+    matches = list(START_HERE_HEREDOC_RE.finditer(text))
+    if len(matches) != 1:
+        return [
+            f"scripts/package-windows.ps1 must write START-HERE.txt exactly once, "
+            f"found {len(matches)} writers in the expected form: "
+            f"{START_HERE_CANONICAL_FORM}"
+        ]
+    m = matches[0]
+    body = m.group(1)
+    errors: list[str] = []
+    if not body.strip():
+        errors.append(
+            f"START-HERE.txt body is empty; expected text in the form: "
+            f"{START_HERE_CANONICAL_FORM}"
+        )
+    outside = text[: m.start()] + text[m.end() :]
+    if START_HERE_NAME_RE.search(outside):
+        errors.append(
+            f"START-HERE.txt is referenced outside its writer block; the only "
+            f"allowed reference is: {START_HERE_CANONICAL_FORM}"
+        )
+    if RETIRED_START_HERE_RE.search(body):
+        errors.append(
+            "START-HERE.txt copy in scripts/package-windows.ps1 must not mention "
+            "the retired six-object Coffer Story; describe Coffer Rotunda setup "
+            "and the Recovery Code (see README.md)"
+        )
+    return errors
+
+
 def compare_manifests(ps1_paths: set[str], iss_paths: set[str]) -> list[str]:
     ps1_cmp = ps1_paths - ZIP_ONLY_REL
     extra_zip_only = iss_paths & ZIP_ONLY_REL
@@ -158,9 +204,12 @@ def check_files(ps1_path: Path, iss_path: Path) -> list[str]:
         return [f"missing package script: {ps1_path}"]
     if not iss_path.is_file():
         return [f"missing installer script: {iss_path}"]
-    ps1_paths = paths_from_package_ps1(ps1_path.read_text())
+    ps1_text = ps1_path.read_text()
+    ps1_paths = paths_from_package_ps1(ps1_text)
     iss_paths = paths_from_cofferly_iss(iss_path.read_text())
-    return compare_manifests(ps1_paths, iss_paths)
+    errors = compare_manifests(ps1_paths, iss_paths)
+    errors.extend(check_start_here_copy(ps1_text))
+    return errors
 
 
 def run_fixture_checks(fix: Path) -> int:
@@ -171,6 +220,10 @@ def run_fixture_checks(fix: Path) -> int:
         ("ship-manifest-zip-only-ok", True),
         ("ship-manifest-iss-wildcard", False),
         ("ship-manifest-matching-explicit", True),
+        ("ship-manifest-start-here-retired", False),
+        ("ship-manifest-start-here-singlequote", False),
+        ("ship-manifest-start-here-value", False),
+        ("ship-manifest-start-here-missing", False),
     ]
     for name, should_pass in cases:
         ps1 = fix / f"{name}.ps1"
