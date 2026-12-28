@@ -10,87 +10,162 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROOT = ROOT
+SKILL_REL = ".cursor/skills/verify-cofferly/SKILL.md"
+FIXTURES_REL = "scripts/fixtures/verify_docs"
 
-STEP_CALL_RE = re.compile(r'^\s*step\s+(\d+)/(\d+)\s+"([^"]+)"')
+# The only accepted form of a step call. Anything else that invokes `step` is an error.
+STEP_CALL_RE = re.compile(r'^\s*step\s+(?:"?(\d+)/(\d+)"?)\s+"([^"]*)"\s*$')
+# Quoted strings, comments and command separators, in that order of precedence.
+SHELL_TOKEN_RE = re.compile(
+    r"""(?P<quoted>'[^']*'|"(?:\\.|[^"\\])*"|\\.)|(?P<comment>(?<![^\s;&|])#.*)|(?P<sep>[;&|]+)"""
+)
+# Words that may precede a command in the same segment (`then step ...`).
+SHELL_PREFIX_RE = re.compile(r"^\s*(?:(?:then|else|elif|if|while|do|time|!|\{|\()\s+)*")
+STEP_WORD_RE = re.compile(r"""^(["']?)step\1(?=\s|$)(?!\s*\()""")
+
 NUMBERED_STEPS_RE = re.compile(r"(\d+)\s+numbered\s+steps", re.IGNORECASE)
-STEP_ZERO_RE = re.compile(r"0/10|step\s+0/10", re.IGNORECASE)
 
 VERIFY_SECTION_RE = re.compile(
     r"^##\s+Verify\s*\n([\s\S]*?)(?=^##\s+\S|\Z)",
     re.MULTILINE,
 )
+FULL_GATE_SECTION_RE = re.compile(
+    r"^##\s+Full gate\s*\n([\s\S]*?)(?=^##\s+\S|\Z)",
+    re.MULTILINE,
+)
+FULL_GATE_LIST_START = "`scripts/verify.sh` — "
+FULL_GATE_LIST_END = ". Fails fast"
+# A top-level bullet plus its indented continuation lines.
+BULLET_RE = re.compile(r"^- (.*(?:\n[ \t]+\S.*)*)", re.MULTILINE)
 
-# Skill.md must mention each main step (1..N) by a short hint derived from verify.sh labels.
-SKILL_STEP_HINTS: dict[int, tuple[str, ...]] = {
-    1: ("vault guard",),
-    2: ("ship-manifest",),
-    3: ("license check",),
-    4: ("docs self-check",),
-    5: ("fmt",),
-    6: ("clippy",),
-    7: ("cargo audit",),
-    8: ("tests",),
-    9: ("coverage",),
-    10: ("GUI smoke",),
+STEP_ZERO_LABEL = "headless libs (libxkbcommon-x11, Vulkan ICD)"
+
+
+class StepSpec(NamedTuple):
+    label: str  # exact label in scripts/verify.sh
+    skill_name: str  # its entry in the SKILL.md Full gate list, without parentheses
+    agents_title: str  # title of its own bullet in AGENTS.md ## Verify
+    agents_markers: tuple[str, ...]  # commands that bullet must name
+
+
+# Main steps 1..N. Changing verify.sh means changing this table and both docs.
+MAIN_STEPS: dict[int, StepSpec] = {
+    1: StepSpec("vault guard", "vault guard", "Vault guard", ("check-vault-paths.sh",)),
+    2: StepSpec(
+        "Windows ship-manifest parity",
+        "Windows ship-manifest parity",
+        "Windows ship manifest",
+        ("check_windows_ship_manifest",),
+    ),
+    3: StepSpec("license check", "license check", "License check", ("check_licenses",)),
+    4: StepSpec(
+        "docs self-check",
+        "docs self-check",
+        "Docs self-check",
+        ("check-docs.sh", "check_verify_docs", "pr-body-check"),
+    ),
+    5: StepSpec("format", "fmt", "Format", ("cargo fmt",)),
+    6: StepSpec("lint (clippy)", "clippy", "Lint", ("clippy",)),
+    7: StepSpec(
+        "security audit (cargo audit)", "cargo audit", "Security audit", ("cargo audit",)
+    ),
+    8: StepSpec("unit tests", "tests", "Unit tests", ("cargo test",)),
+    9: StepSpec(
+        "coverage gate (>=74% lines, views/capture excluded)",
+        "coverage",
+        "Coverage gate",
+        ("llvm-cov",),
+    ),
+    10: StepSpec(
+        "GUI smoke (capture story-unlock and the 3D rotunda-unlock, isolated data dirs)",
+        "GUI smoke",
+        "GUI smoke",
+        ("COFFERLY_CAPTURE", "xvfb"),
+    ),
 }
 
-# AGENTS.md Verify section must document every script/command wired in verify.sh per step.
-AGENTS_STEP_MARKERS: dict[int, tuple[str, ...]] = {
-    1: ("check-vault-paths.sh",),
-    2: ("check_windows_ship_manifest",),
-    3: ("check_licenses",),
-    4: ("check-docs.sh", "check_verify_docs", "pr-body-check"),
-    5: ("cargo fmt",),
-    6: ("clippy",),
-    7: ("cargo audit",),
-    8: ("cargo test",),
-    9: ("llvm-cov",),
-    10: ("COFFERLY_CAPTURE", "xvfb"),
-}
+
+class ParsedStep(NamedTuple):
+    num: int
+    total: int
+    label: str
 
 
-class ParsedStep:
-    __slots__ = ("num", "total", "label")
+def _command_segments(line: str) -> list[str]:
+    """Split a shell line at unquoted `;`, `&`, `|`, dropping any comment."""
+    segments: list[str] = []
+    start = 0
+    end = len(line)
+    for m in SHELL_TOKEN_RE.finditer(line):
+        if m.lastgroup == "comment":
+            end = m.start()
+            break
+        if m.lastgroup == "sep":
+            segments.append(line[start : m.start()])
+            start = m.end()
+    segments.append(line[start:end])
+    return segments
 
-    def __init__(self, num: int, total: int, label: str) -> None:
-        self.num = num
-        self.total = total
-        self.label = label
+
+def _invokes_step(line: str) -> bool:
+    return any(
+        STEP_WORD_RE.match(SHELL_PREFIX_RE.sub("", segment))
+        for segment in _command_segments(line)
+    )
 
 
 def parse_verify_steps(verify_sh: Path) -> list[ParsedStep]:
+    """Return step calls in source order; raise on a `step` call in any other form."""
     if not verify_sh.is_file():
         raise FileNotFoundError(f"missing {verify_sh}")
     steps: list[ParsedStep] = []
-    for line in verify_sh.read_text().splitlines():
+    for lineno, line in enumerate(verify_sh.read_text().splitlines(), 1):
+        if not _invokes_step(line):
+            continue
         m = STEP_CALL_RE.match(line)
         if not m:
-            continue
+            raise ValueError(
+                f"line {lineno}: unrecognized step call {line.strip()!r} "
+                '(expected: step N/M "Label" on its own line)'
+            )
         steps.append(ParsedStep(int(m.group(1)), int(m.group(2)), m.group(3)))
     return steps
 
 
-def _main_step_totals(steps: list[ParsedStep]) -> tuple[int, int]:
-    """Return (highest numbered main step, denominator) for steps 1..N."""
-    if not steps:
-        return 0, 0
+def check_steps(steps: list[ParsedStep]) -> int:
+    """Validate numbering, source order and labels; return the main step count N."""
     totals = {s.total for s in steps}
     if len(totals) != 1:
         raise ValueError(f"verify.sh steps use mixed denominators: {sorted(totals)}")
     total = totals.pop()
-    main = [s for s in steps if s.num >= 1]
-    if not main:
-        raise ValueError("verify.sh has no main steps 1..N")
-    nums = sorted(s.num for s in main)
-    expected = list(range(1, total + 1))
-    if nums != expected:
+    nums = [s.num for s in steps]
+    zeros = nums.count(0)
+    if zeros != 1:
+        raise ValueError(f"verify.sh must call step 0/{total} exactly once, found {zeros}")
+    main = sorted(n for n in nums if n != 0)
+    if main != list(range(1, total + 1)):
         raise ValueError(
-            f"verify.sh main steps are {nums}, expected consecutive 1..{total}"
+            f"verify.sh main steps are {main}, expected consecutive 1..{total}"
         )
-    return total, total
+    if nums != list(range(total + 1)):
+        raise ValueError(
+            f"verify.sh steps are out of order in the source: {nums}, expected 0..{total}"
+        )
+    if total != len(MAIN_STEPS):
+        raise ValueError(
+            f"verify.sh has {total} main steps but check_verify_docs.py knows {len(MAIN_STEPS)}"
+        )
+    for s in steps:
+        expected = MAIN_STEPS[s.num].label if s.num else STEP_ZERO_LABEL
+        if s.label != expected:
+            raise ValueError(
+                f"step {s.num}/{total} label is {s.label!r}, expected {expected!r}"
+            )
+    return total
 
 
 def verify_section(agents_md: Path) -> str:
@@ -103,101 +178,137 @@ def verify_section(agents_md: Path) -> str:
     return m.group(1)
 
 
-def check_skill(skill_md: Path, steps: list[ParsedStep], main_total: int) -> list[str]:
-    errors: list[str] = []
+def full_gate_entries(section: str) -> list[str]:
+    """Split the Full gate step list at commas outside parentheses and backticks."""
+    start = section.find(FULL_GATE_LIST_START)
+    if start < 0:
+        raise ValueError(
+            f"SKILL.md Full gate has no step list starting with {FULL_GATE_LIST_START!r}"
+        )
+    text = section[start + len(FULL_GATE_LIST_START) :]
+    entries: list[str] = []
+    current = ""
+    depth = 0
+    in_code = False
+    for i, char in enumerate(text):
+        if not in_code and depth == 0 and text.startswith(FULL_GATE_LIST_END, i):
+            entries.append(current)
+            return [e.replace("**", "").strip() for e in entries]
+        if char == "`":
+            in_code = not in_code
+        elif not in_code:
+            depth += {"(": 1, ")": -1}.get(char, 0)
+            if char == "," and depth == 0:
+                entries.append(current)
+                current = ""
+                continue
+        current += char
+    raise ValueError(f"SKILL.md Full gate step list must end with {FULL_GATE_LIST_END!r}")
+
+
+def _without_parentheses(entry: str) -> str:
+    entry = re.sub(r"`[^`]*`", "", entry)
+    count = 1
+    while count:
+        entry, count = re.subn(r"\([^()]*\)", "", entry)
+    return " ".join(entry.split())
+
+
+def check_skill(skill_md: Path, main_total: int) -> list[str]:
     if not skill_md.is_file():
         return [f"missing {skill_md}"]
-
-    body = skill_md.read_text()
-    m = NUMBERED_STEPS_RE.search(body)
+    m = FULL_GATE_SECTION_RE.search(skill_md.read_text())
     if not m:
+        return ["SKILL.md has no ## Full gate section"]
+    section = m.group(1)
+    errors: list[str] = []
+
+    counts = [int(n) for n in NUMBERED_STEPS_RE.findall(section)]
+    if not counts:
         errors.append(
             "SKILL.md must state the numbered step count "
             f'(e.g. "{main_total} numbered steps")'
         )
-    else:
-        stated = int(m.group(1))
+    for stated in counts:
         if stated != main_total:
             errors.append(
                 f"SKILL.md says {stated} numbered steps but verify.sh defines "
                 f"{main_total} main steps (1/{main_total} .. {main_total}/{main_total})"
             )
 
-    has_zero = any(s.num == 0 for s in steps)
-    if has_zero and not STEP_ZERO_RE.search(body):
+    if not re.search(rf"(?<!\d)0/{main_total}(?!\d)", section):
         errors.append(
-            "verify.sh defines step 0/10 (Linux preflight) but SKILL.md does not "
-            'mention "0/10" or "step 0/10"'
+            f"SKILL.md Full gate does not mention step 0/{main_total} (Linux preflight)"
         )
 
-    for num in range(1, main_total + 1):
-        hints = SKILL_STEP_HINTS.get(num)
-        if not hints:
-            label = next((s.label for s in steps if s.num == num), str(num))
+    try:
+        entries = full_gate_entries(section)
+    except ValueError as exc:
+        return errors + [str(exc)]
+    if len(entries) != main_total:
+        errors.append(
+            f"SKILL.md Full gate lists {len(entries)} entries, "
+            f"expected one per main step ({main_total})"
+        )
+    for num, entry in enumerate(entries[:main_total], 1):
+        expected = MAIN_STEPS[num].skill_name
+        if _without_parentheses(entry).lower() != expected.lower():
             errors.append(
-                f"internal: no SKILL_STEP_HINTS for verify step {num}/{main_total} ({label!r})"
-            )
-            continue
-        if not any(h.lower() in body.lower() for h in hints):
-            label = next(s.label for s in steps if s.num == num)
-            errors.append(
-                f"SKILL.md Full gate line missing hint for step {num}/{main_total} "
-                f"({label!r}); expected one of: {', '.join(hints)}"
+                f"SKILL.md Full gate entry {num} is {_without_parentheses(entry)!r}, "
+                f"expected {expected!r} (step {num}/{main_total})"
             )
 
     return errors
 
 
 def check_agents(agents_md: Path, main_total: int) -> list[str]:
-    errors: list[str] = []
     try:
         section = verify_section(agents_md)
     except (FileNotFoundError, ValueError) as exc:
         return [str(exc)]
 
+    errors: list[str] = []
+    bullets = BULLET_RE.findall(section)
     for num in range(1, main_total + 1):
-        markers = AGENTS_STEP_MARKERS.get(num)
-        if not markers:
-            errors.append(f"internal: no AGENTS_STEP_MARKERS for step {num}/{main_total}")
+        spec = MAIN_STEPS[num]
+        own = [b for b in bullets if b.startswith(f"{spec.agents_title}:")]
+        if len(own) != 1:
+            errors.append(
+                f'AGENTS.md Verify needs exactly one "- {spec.agents_title}:" bullet '
+                f"for step {num}/{main_total}, found {len(own)}"
+            )
             continue
-        section_lower = section.lower()
-        missing = [m for m in markers if m.lower() not in section_lower]
+        missing = [m for m in spec.agents_markers if m.lower() not in own[0].lower()]
         if missing:
             errors.append(
-                f"AGENTS.md Verify omits documentation for verify step {num}/{main_total}; "
-                f"missing: {', '.join(missing)}"
+                f'AGENTS.md "- {spec.agents_title}:" bullet (step {num}/{main_total}) '
+                f"is missing: {', '.join(missing)}"
             )
 
     return errors
 
 
 def check_repo(repo_root: Path) -> list[str]:
-    errors: list[str] = []
     verify_sh = repo_root / "scripts" / "verify.sh"
-    skill_md = repo_root / ".cursor/skills/verify-cofferly/SKILL.md"
+    skill_md = repo_root / SKILL_REL
     agents_md = repo_root / "AGENTS.md"
 
     try:
         steps = parse_verify_steps(verify_sh)
+        if not steps:
+            return [
+                f"{verify_sh}: no step N/M calls found "
+                '(expected lines like: step 1/10 "vault guard")'
+            ]
+        main_total = check_steps(steps)
     except FileNotFoundError as exc:
         return [str(exc)]
-
-    if not steps:
-        return [
-            f"{verify_sh}: no step N/M calls found "
-            '(expected lines like: step 1/10 "vault guard")'
-        ]
-
-    try:
-        main_total, denom = _main_step_totals(steps)
     except ValueError as exc:
-        errors.append(f"{verify_sh}: {exc}")
-        return errors
+        return [f"{verify_sh}: {exc}"]
 
-    errors.extend(check_skill(skill_md, steps, main_total))
-    errors.extend(check_agents(agents_md, main_total))
+    errors = check_skill(skill_md, main_total) + check_agents(agents_md, main_total)
 
-    # Helpful diff-style listing when step count drifts.
+    # Helpful diff-style listing when the docs drift.
     if errors:
         listed = ", ".join(f"{s.num}/{s.total} {s.label!r}" for s in steps)
         errors.insert(0, f"verify.sh steps ({len(steps)} calls): {listed}")
@@ -206,156 +317,165 @@ def check_repo(repo_root: Path) -> list[str]:
 
 
 def run_fixtures() -> int:
-    fix = ROOT / "scripts/fixtures/verify_docs"
-    good = fix / "good"
-    bad_skill = fix / "bad-skill-count"
-    bad_agents = fix / "bad-agents-missing"
-
-    if check_repo(good):
-        print("fixture good/ should pass", file=sys.stderr)
-        return 1
-
-    err_skill = check_repo(bad_skill)
-    if not err_skill:
-        print("fixture bad-skill-count/ should fail", file=sys.stderr)
-        return 1
-    if not any("numbered steps" in e for e in err_skill):
-        print("bad-skill-count fixture should mention numbered steps", file=sys.stderr)
-        return 1
-
-    err_agents = check_repo(bad_agents)
-    if not err_agents:
-        print("fixture bad-agents-missing/ should fail", file=sys.stderr)
-        return 1
-    if not any("AGENTS.md Verify omits" in e for e in err_agents):
-        print("bad-agents-missing fixture should cite AGENTS.md", file=sys.stderr)
-        return 1
+    fix = ROOT / FIXTURES_REL
+    # fixture name -> the diagnostic it must produce (None: must pass)
+    cases: dict[str, str | None] = {
+        "good": None,
+        "bad-skill-count": "SKILL.md says 9 numbered steps but verify.sh defines 10 main steps",
+        "bad-agents-missing": 'needs exactly one "- License check:" bullet for step 3/10, found 0',
+    }
+    for name, expected in cases.items():
+        errors = check_repo(fix / name)
+        ok = not errors if expected is None else any(expected in e for e in errors)
+        if not ok:
+            want = "no errors" if expected is None else repr(expected)
+            print(f"fixture {name}/: expected {want}, got {errors}", file=sys.stderr)
+            return 1
 
     print("verify docs fixtures OK")
     return 0
 
 
-def _minimal_verify_sh() -> str:
-    lines = ['#!/usr/bin/env bash', "set -euo pipefail"]
-    lines.append('if [[ "$(uname -s)" == Linux ]]; then')
-    lines.append('  step 0/10 "headless libs (libxkbcommon-x11, Vulkan ICD)"')
-    lines.append("fi")
-    specs = [
-        (1, "vault guard"),
-        (2, "Windows ship-manifest parity"),
-        (3, "license check"),
-        (4, "docs self-check"),
-        (5, "format"),
-        (6, "lint (clippy)"),
-        (7, "security audit (cargo audit)"),
-        (8, "unit tests"),
-        (9, "coverage gate (>=74% lines, views/capture excluded)"),
-        (10, "GUI smoke (capture story-unlock and the 3D rotunda-unlock, isolated data dirs)"),
-    ]
-    for num, label in specs:
-        lines.append(f'step {num}/10 "{label}"')
-    lines.append("")
-    return "\n".join(lines)
+Mutation = Callable[[str], str]
 
 
-def _minimal_skill(numbered: int = 10) -> str:
-    return (
-        "# verify-cofferly\n\n"
-        "## Full gate\n"
-        "`scripts/verify.sh` — vault guard, Windows ship-manifest parity, "
-        "license check, docs self-check, fmt, clippy, cargo audit, tests, "
-        f"coverage (>=74%), GUI smoke ({numbered} numbered steps; "
-        "Linux adds step 0/10 headless preflight).\n"
+def _replace(old: str, new: str, count: int = 1) -> Mutation:
+    """Replace text that must be present, so a stale spec case cannot go vacuous."""
+
+    def mutate(text: str) -> str:
+        if old not in text:
+            raise ValueError(f"mutation target not found: {old!r}")
+        return text.replace(old, new, count)
+
+    return mutate
+
+
+def _drop_line(prefix: str) -> Mutation:
+    def mutate(text: str) -> str:
+        lines = text.splitlines(keepends=True)
+        kept = [line for line in lines if not line.startswith(prefix)]
+        if len(kept) == len(lines):
+            raise ValueError(f"mutation target not found: {prefix!r}")
+        return "".join(kept)
+
+    return mutate
+
+
+def _chain(*mutations: Mutation) -> Mutation:
+    def mutate(text: str) -> str:
+        for m in mutations:
+            text = m(text)
+        return text
+
+    return mutate
+
+
+def _spec_cases() -> list[tuple[str, str, Mutation, str]]:
+    """(name, file, mutation of the good fixture, diagnostic it must produce)."""
+    sh, skill, agents = "scripts/verify.sh", SKILL_REL, "AGENTS.md"
+    step0 = f'  step 0/10 "{STEP_ZERO_LABEL}"\n'
+    fmt_block = 'step 5/10 "format"\ncargo fmt -- --check\n'
+    lint_block = (
+        'step 6/10 "lint (clippy)"\n'
+        "cargo clippy --all-targets --locked -- -D warnings\n"
     )
+    swapped = lint_block.replace("6/10", "5/10") + "\n" + fmt_block.replace("5/10", "6/10")
 
+    def append(line: str) -> Mutation:
+        return lambda text: f"{text}\n{line}\n"
 
-def _minimal_agents(*, omit_markers: tuple[str, ...] = ()) -> str:
-    body = """# AGENTS.md
+    def no_bullet(title: str, num: int) -> tuple[str, str, Mutation, str]:
+        return (
+            f"AGENTS drops {title} bullet",
+            agents,
+            _drop_line(f"- {title}:"),
+            f'needs exactly one "- {title}:" bullet for step {num}/10, found 0',
+        )
 
-## Verify
-**Run `scripts/verify.sh` before every PR.**
-
-Single steps:
-- Vault guard: `scripts/check-vault-paths.sh`
-- Windows ship manifest: `scripts/check_windows_ship_manifest.py`
-- License check: `scripts/check_licenses.py`
-- Docs self-check: `scripts/check-docs.sh`, `scripts/check_verify_docs.py`, `pr-body-check`
-- Format: `cargo fmt -- --check`
-- Lint: `cargo clippy --all-targets --locked -- -D warnings`
-- Security audit: `cargo audit`
-- Unit tests: `cargo test --locked`
-- Coverage gate: `cargo llvm-cov --locked --fail-under-lines 74`
-- GUI smoke: `COFFERLY_CAPTURE` under `xvfb-run`
-
-## Purpose and proof (required)
-"""
-    for marker in omit_markers:
-        body = body.replace(marker, "")
-    return body
+    return [
+        ("SKILL wrong step count", skill,
+         _replace("10 numbered steps", "11 numbered steps"),
+         "SKILL.md says 11 numbered steps"),
+        ("SKILL drops tests", skill, _replace(" tests, coverage", " coverage"),
+         "lists 9 entries, expected one per main step (10)"),
+        ("SKILL swaps fmt and clippy", skill, _replace("fmt, clippy", "clippy, fmt"),
+         "entry 5 is 'clippy', expected 'fmt'"),
+        ("SKILL adds deploy", skill, _replace("fmt, clippy", "fmt, deploy, clippy"),
+         "entry 6 is 'deploy', expected 'clippy'"),
+        ("SKILL step 10/10 for step 0/10", skill, _replace("step 0/10", "step 10/10"),
+         "does not mention step 0/10"),
+        no_bullet("License check", 3),
+        no_bullet("Unit tests", 8),
+        no_bullet("Lint", 6),
+        ("AGENTS removes check_licenses", agents,
+         _replace("check_licenses", "", count=-1),
+         '"- License check:" bullet (step 3/10) is missing: check_licenses'),
+        ("AGENTS renames Verify heading", agents, _replace("## Verify\n", "## Checks\n"),
+         "AGENTS.md has no ## Verify section"),
+        ("verify.sh has no steps", sh, lambda _: "#!/bin/bash\necho hi\n",
+         "no step N/M calls found"),
+        ("verify.sh renames step 1", sh,
+         _replace('"vault guard"', '"vault path check"'),
+         "step 1/10 label is 'vault path check', expected 'vault guard'"),
+        ("verify.sh swaps format and clippy", sh,
+         _replace(f"{fmt_block}\n{lint_block}", swapped),
+         "step 5/10 label is 'lint (clippy)', expected 'format'"),
+        ("verify.sh moves step 0 last", sh,
+         _chain(_replace(step0, "  :\n"), append(step0.strip())),
+         "out of order in the source"),
+        ("verify.sh comments out step 0", sh, _replace("  step 0/10", "  : # step 0/10"),
+         "must call step 0/10 exactly once, found 0"),
+        ("verify.sh deletes step 0", sh, _replace(step0, "  :\n"),
+         "must call step 0/10 exactly once, found 0"),
+        ("verify.sh duplicates step 0", sh, _replace(step0, step0 * 2),
+         "must call step 0/10 exactly once, found 2"),
+        ("verify.sh drops step 3", sh, _drop_line("step 3/10"),
+         "main steps are [1, 2, 4, 5, 6, 7, 8, 9, 10]"),
+        ("verify.sh duplicates step 1", sh, append('step 1/10 "vault guard"'),
+         "main steps are [1, 1, 2,"),
+        ("verify.sh mixes denominators", sh, _replace("step 3/10", "step 3/11"),
+         "mixed denominators: [10, 11]"),
+        ("verify.sh single-quoted extra step", sh, append("step 11/10 'extra'"),
+         "unrecognized step call \"step 11/10 'extra'\""),
+        ("verify.sh step after &&", sh, append('true && step 11/10 "extra"'),
+         "unrecognized step call 'true && step 11/10"),
+        ("verify.sh step after then", sh, append('if true; then step 11/10 "x"; fi'),
+         "unrecognized step call 'if true; then step"),
+    ]
 
 
 def run_spec(check_script: Path) -> int:
     py = sys.executable
-    cases: list[tuple[str, dict[str, str], bool]] = [
-        (
-            "matching docs pass",
-            {
-                "scripts/verify.sh": _minimal_verify_sh(),
-                ".cursor/skills/verify-cofferly/SKILL.md": _minimal_skill(10),
-                "AGENTS.md": _minimal_agents(),
-            },
-            True,
-        ),
-        (
-            "zero verify steps fails",
-            {
-                "scripts/verify.sh": "#!/bin/bash\nset -e\necho hi\n",
-                ".cursor/skills/verify-cofferly/SKILL.md": _minimal_skill(10),
-                "AGENTS.md": _minimal_agents(),
-            },
-            False,
-        ),
-        (
-            "wrong skill step count fails",
-            {
-                "scripts/verify.sh": _minimal_verify_sh(),
-                ".cursor/skills/verify-cofferly/SKILL.md": _minimal_skill(9),
-                "AGENTS.md": _minimal_agents(),
-            },
-            False,
-        ),
-        (
-            "missing agents marker fails",
-            {
-                "scripts/verify.sh": _minimal_verify_sh(),
-                ".cursor/skills/verify-cofferly/SKILL.md": _minimal_skill(10),
-                "AGENTS.md": _minimal_agents(omit_markers=("check_licenses",)),
-            },
-            False,
-        ),
-    ]
-
-    for name, files, should_pass in cases:
+    good = ROOT / FIXTURES_REL / "good"
+    unchanged = ("unchanged good tree", "AGENTS.md", lambda text: text, None)
+    for name, rel, mutate, expected in [unchanged, *_spec_cases()]:
         tmp = Path(tempfile.mkdtemp(prefix="verify-docs-spec-"))
         try:
-            for rel, content in files.items():
-                p = tmp / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content)
+            shutil.copytree(good, tmp, dirs_exist_ok=True)
+            target = tmp / rel
+            target.write_text(mutate(target.read_text()))
             proc = subprocess.run(
                 [py, str(check_script), "--repo-root", str(tmp)],
                 capture_output=True,
                 text=True,
             )
-            if should_pass and proc.returncode != 0:
-                print(f"spec FAIL {name}: expected pass, got {proc.returncode}", file=sys.stderr)
-                print(proc.stderr or proc.stdout, file=sys.stderr)
-                return 1
-            if not should_pass and proc.returncode == 0:
-                print(f"spec FAIL {name}: expected fail, got pass", file=sys.stderr)
-                return 1
+        except ValueError as exc:
+            print(f"spec FAIL {name}: {exc}", file=sys.stderr)
+            return 1
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+        if expected is None:
+            ok = proc.returncode == 0
+        else:
+            ok = proc.returncode == 1 and expected in proc.stderr
+        if not ok:
+            print(
+                f"spec FAIL {name}: expected {expected or 'pass'!r}, "
+                f"got exit {proc.returncode}",
+                file=sys.stderr,
+            )
+            print(proc.stderr or proc.stdout, file=sys.stderr)
+            return 1
 
     print("verify docs spec OK")
     return 0
@@ -369,6 +489,18 @@ class ParseTests(unittest.TestCase):
         steps = parse_verify_steps(path)
         self.assertEqual(len(steps), 2)
         self.assertEqual(steps[0].num, 1)
+
+    def test_step_detection_ignores_definitions_comments_and_strings(self) -> None:
+        for line in (
+            "step() { printf '%s' \"$1\"; }",
+            "# then; step 1/10",
+            "true # && step 1/10",
+            "echo 'a; step 1/10'",
+            'echo "run && step 1/10"',
+        ):
+            self.assertFalse(_invokes_step(line), line)
+        for line in ("step 11/10 'x'", "x; step", "a || step 1/10", "then step 1/10"):
+            self.assertTrue(_invokes_step(line), line)
 
 
 def main() -> int:
