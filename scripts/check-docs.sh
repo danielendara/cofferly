@@ -35,5 +35,15 @@ if ! python3 scripts/check_egui_comment_versions.py --spec; then
   fail=1
 fi
 
+if ! python3 scripts/check_verify_docs.py; then
+  fail=1
+fi
+if ! python3 scripts/check_verify_docs.py --fixtures; then
+  fail=1
+fi
+if ! python3 scripts/check_verify_docs.py --spec; then
+  fail=1
+fi
+
 [[ $fail -eq 0 ]] && echo "docs check OK"
 exit $fail
