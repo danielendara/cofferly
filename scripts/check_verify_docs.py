@@ -18,14 +18,13 @@ SKILL_REL = ".cursor/skills/verify-cofferly/SKILL.md"
 FIXTURES_REL = "scripts/fixtures/verify_docs"
 
 # The only accepted form of a step call. Anything else that invokes `step` is an error.
-STEP_CALL_RE = re.compile(r'^\s*step\s+(?:"?(\d+)/(\d+)"?)\s+"([^"]*)"\s*$')
-# Quoted strings, comments and command separators, in that order of precedence.
-SHELL_TOKEN_RE = re.compile(
-    r"""(?P<quoted>'[^']*'|"(?:\\.|[^"\\])*"|\\.)|(?P<comment>(?<![^\s;&|])#.*)|(?P<sep>[;&|]+)"""
-)
-# Words that may precede a command in the same segment (`then step ...`).
-SHELL_PREFIX_RE = re.compile(r"^\s*(?:(?:then|else|elif|if|while|do|time|!|\{|\()\s+)*")
-STEP_WORD_RE = re.compile(r"""^(["']?)step\1(?=\s|$)(?!\s*\()""")
+STEP_CALL_RE = re.compile(r'^\s*step\s+(\d+)/(\d+)\s+"([^"$`\\]*)"\s*$')
+# A redirection operator, with its optional file descriptor. Its target is the next word.
+REDIRECT_RE = re.compile(r"&>>?|(?:\d+|\{\w+\})?(?:<<<|<<-?|<>|<&|>>|>&|>\||<|>)")
+ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
+FUNCTION_PARENS_RE = re.compile(r"\s*\(\s*\)")
+# Reserved words after which the next word is still in command position.
+SHELL_KEYWORDS = frozenset("then else elif if while until do time ! {".split())
 
 NUMBERED_STEPS_RE = re.compile(r"(\d+)\s+numbered\s+steps", re.IGNORECASE)
 
@@ -95,27 +94,94 @@ class ParsedStep(NamedTuple):
     label: str
 
 
-def _command_segments(line: str) -> list[str]:
-    """Split a shell line at unquoted `;`, `&`, `|`, dropping any comment."""
-    segments: list[str] = []
-    start = 0
-    end = len(line)
-    for m in SHELL_TOKEN_RE.finditer(line):
-        if m.lastgroup == "comment":
-            end = m.start()
+def _scan_double_quoted(line: str, i: int, found: list[str]) -> int:
+    """Return the index after the closing quote (-1 if none), scanning substitutions."""
+    while i < len(line):
+        if line[i] == '"':
+            return i + 1
+        if line[i] == "\\":
+            i += 2
+        elif line.startswith("$(", i):
+            i = _scan_commands(line, i + 2, ")", found)
+        elif line[i] == "`":
+            i = _scan_commands(line, i + 1, "`", found)
+        else:
+            i += 1
+    return -1
+
+
+def _scan_commands(line: str, i: int, closer: str, found: list[str]) -> int:
+    """Collect command names from `i` up to `closer`; return the index after it."""
+    word: str | None = None  # current word with quotes removed
+    start = i
+    command_position = True
+    redirect_target = False
+
+    def end_word() -> None:
+        nonlocal word, command_position, redirect_target
+        if word is None:
+            return
+        if redirect_target:
+            redirect_target = False
+        elif command_position:
+            raw = line[start:i]
+            if raw not in SHELL_KEYWORDS and not ASSIGNMENT_RE.match(raw):
+                command_position = False
+                if not FUNCTION_PARENS_RE.match(line, i):
+                    found.append(word)
+        word = None
+
+    def extend(text: str) -> None:
+        nonlocal word, start
+        if word is None:
+            word, start = "", i
+        word += text
+
+    while i < len(line):
+        char = line[i]
+        redirect = REDIRECT_RE.match(line, i)
+        if char == closer:
+            end_word()
+            return i + 1
+        if char in " \t":
+            end_word()
+            i += 1
+        elif char == "#" and word is None:
             break
-        if m.lastgroup == "sep":
-            segments.append(line[start : m.start()])
-            start = m.end()
-    segments.append(line[start:end])
-    return segments
+        elif char == "\\":
+            extend(line[i + 1 : i + 2])
+            i += 2
+        elif char == "'" and (close := line.find("'", i + 1)) >= 0:
+            extend(line[i + 1 : close])
+            i = close + 1
+        elif char == '"' and (after := _scan_double_quoted(line, i + 1, found)) >= 0:
+            extend(line[i + 1 : after - 1])
+            i = after
+        elif line.startswith(("$(", "<(", ">("), i):
+            extend(char)
+            i = _scan_commands(line, i + 2, ")", found)
+        elif char == "`":
+            extend("")
+            i = _scan_commands(line, i + 1, "`", found)
+        elif redirect and not (char.isdigit() and word is not None):
+            end_word()
+            redirect_target = True
+            i = redirect.end()
+        elif char in ";&|()":
+            end_word()
+            command_position, redirect_target = True, False
+            i = _scan_commands(line, i + 1, ")", found) if char == "(" else i + 1
+        else:
+            extend(char)
+            i += 1
+    end_word()
+    return len(line)
 
 
 def _invokes_step(line: str) -> bool:
-    return any(
-        STEP_WORD_RE.match(SHELL_PREFIX_RE.sub("", segment))
-        for segment in _command_segments(line)
-    )
+    found: list[str] = []
+    _scan_commands(line, 0, "", found)
+    return "step" in found
 
 
 def parse_verify_steps(verify_sh: Path) -> list[ParsedStep]:
@@ -207,11 +273,21 @@ def full_gate_entries(section: str) -> list[str]:
 
 
 def _without_parentheses(entry: str) -> str:
-    entry = re.sub(r"`[^`]*`", "", entry)
-    count = 1
-    while count:
-        entry, count = re.subn(r"\([^()]*\)", "", entry)
-    return " ".join(entry.split())
+    """Drop parenthetical annotations; keep the text of backtick spans outside them."""
+    kept = ""
+    depth = 0
+    in_code = False
+    for char in entry:
+        if char == "`":
+            in_code = not in_code
+            continue
+        if not in_code and char == "(":
+            depth += 1
+        elif not in_code and char == ")" and depth:
+            depth -= 1
+        elif not depth:
+            kept += char
+    return " ".join(kept.split())
 
 
 def check_skill(skill_md: Path, main_total: int) -> list[str]:
@@ -236,9 +312,14 @@ def check_skill(skill_md: Path, main_total: int) -> list[str]:
                 f"{main_total} main steps (1/{main_total} .. {main_total}/{main_total})"
             )
 
-    if not re.search(rf"(?<!\d)0/{main_total}(?!\d)", section):
+    preflight = f"Linux adds step 0/{main_total} headless preflight"
+    fractions = len(re.findall(rf"(?<!\d)0/{main_total}(?!\d)", section))
+    phrases = len(re.findall(rf"\b{re.escape(preflight)}(?![\w-])", section))
+    if (fractions, phrases) != (1, 1):
         errors.append(
-            f"SKILL.md Full gate does not mention step 0/{main_total} (Linux preflight)"
+            f"SKILL.md Full gate does not mention step 0/{main_total} (Linux preflight) "
+            f"exactly once as {preflight!r} "
+            f"(found 0/{main_total} {fractions} time(s), the phrase {phrases})"
         )
 
     try:
@@ -384,6 +465,17 @@ def _spec_cases() -> list[tuple[str, str, Mutation, str]]:
     def append(line: str) -> Mutation:
         return lambda text: f"{text}\n{line}\n"
 
+    appended_line = len((ROOT / FIXTURES_REL / "good" / sh).read_text().splitlines()) + 2
+
+    def bad_call(name: str, line: str) -> tuple[str, str, Mutation, str]:
+        return (
+            name,
+            sh,
+            append(line),
+            f"line {appended_line}: unrecognized step call {line!r} "
+            '(expected: step N/M "Label" on its own line)',
+        )
+
     def no_bullet(title: str, num: int) -> tuple[str, str, Mutation, str]:
         return (
             f"AGENTS drops {title} bullet",
@@ -441,6 +533,16 @@ def _spec_cases() -> list[tuple[str, str, Mutation, str]]:
          "unrecognized step call 'true && step 11/10"),
         ("verify.sh step after then", sh, append('if true; then step 11/10 "x"; fi'),
          "unrecognized step call 'if true; then step"),
+        bad_call("verify.sh step in subshell", "(step 11/10 'extra')"),
+        bad_call("verify.sh step after assignment", 'FOO=1 step 11/10 "extra"'),
+        bad_call("verify.sh step after redirect", '>/dev/null step 11/10 "extra"'),
+        ("SKILL adds backticked deploy to an entry", skill,
+         _replace("fmt, clippy", "fmt `deploy`, clippy"),
+         "SKILL.md Full gate entry 5 is 'fmt deploy', expected 'fmt' (step 5/10)"),
+        ("SKILL detaches 0/10 from the preflight phrase", skill,
+         _replace("step 0/10 headless preflight", "step 10/10 headless preflight; see 0/10"),
+         "SKILL.md Full gate does not mention step 0/10 (Linux preflight) exactly once as "
+         "'Linux adds step 0/10 headless preflight' (found 0/10 1 time(s), the phrase 0)"),
     ]
 
 
@@ -497,10 +599,13 @@ class ParseTests(unittest.TestCase):
             "true # && step 1/10",
             "echo 'a; step 1/10'",
             'echo "run && step 1/10"',
+            "echo step >/dev/null 2>&1",
         ):
             self.assertFalse(_invokes_step(line), line)
-        for line in ("step 11/10 'x'", "x; step", "a || step 1/10", "then step 1/10"):
+        for line in ("step 11/10 'x'", "x; step", "a || step 1/10", "then step 1/10",
+                     'echo "$(step 1/10)"', 'echo "`step 1/10`"', 'x="a b" 2>&1 step'):
             self.assertTrue(_invokes_step(line), line)
+        self.assertIsNone(STEP_CALL_RE.match('step "1/10 "x"'))
 
 
 def main() -> int:
