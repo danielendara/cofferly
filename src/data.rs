@@ -300,17 +300,30 @@ impl Wallet {
         entry_index: usize,
         date: NaiveDate,
         signed_amount: i64,
+        original: Option<&Entry>,
     ) -> bool {
-        entry_index < self.entries.len() && self.goes_negative_at(entry_index, date, signed_amount)
+        entry_index < self.entries.len()
+            && self.goes_negative_at(entry_index, date, signed_amount, original)
     }
 
     /// Would appending an entry leave the balance below zero at its place in
     /// date order or anywhere after?
     pub fn goes_negative_if_added(&self, date: NaiveDate, signed_amount: i64) -> bool {
-        self.goes_negative_at(self.entries.len(), date, signed_amount)
+        self.goes_negative_at(self.entries.len(), date, signed_amount, None)
     }
 
-    fn goes_negative_at(&self, entry_index: usize, date: NaiveDate, signed_amount: i64) -> bool {
+    fn goes_negative_at(
+        &self,
+        entry_index: usize,
+        date: NaiveDate,
+        signed_amount: i64,
+        original: Option<&Entry>,
+    ) -> bool {
+        let check_from = match original {
+            Some(orig) if orig.amount_cents > 0 && date > orig.date => (orig.date, entry_index),
+            _ => (date, entry_index),
+        };
+
         let mut candidates: Vec<(NaiveDate, usize, i64)> = self
             .entries
             .iter()
@@ -323,9 +336,11 @@ impl Wallet {
 
         let mut balance = self.starting_balance_cents;
         let mut reached = false;
-        for (_, index, amount) in candidates {
+        for (entry_date, index, amount) in candidates {
+            if !reached && (entry_date, index) >= check_from {
+                reached = true;
+            }
             balance = clamp_cents(balance.saturating_add(amount));
-            reached |= index == entry_index;
             if reached && balance < 0 {
                 return true;
             }
@@ -902,13 +917,13 @@ mod tests {
 
         // The backdated -5.00 sits first in date order, so it is negative there
         // even though it is the later entry in the list.
-        assert!(wallet.goes_negative_with(1, jul(1), -500));
-        assert!(wallet.goes_negative_with(1, jul(1), -300));
+        assert!(wallet.goes_negative_with(1, jul(1), -500, None));
+        assert!(wallet.goes_negative_with(1, jul(1), -300, None));
         // Moving it after the +10.00 income keeps every point non-negative.
-        assert!(!wallet.goes_negative_with(1, jul(11), -500));
+        assert!(!wallet.goes_negative_with(1, jul(11), -500, None));
         // A money-out correction moved earlier takes an earlier point below zero.
-        assert!(wallet.goes_negative_with(0, jul(1), -100));
-        assert!(!wallet.goes_negative_with(0, jul(10), 1000));
+        assert!(wallet.goes_negative_with(0, jul(1), -100, None));
+        assert!(!wallet.goes_negative_with(0, jul(10), 1000, None));
     }
 
     #[test]
