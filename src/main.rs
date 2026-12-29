@@ -1940,9 +1940,10 @@ impl CofferlyApp {
         entry_index: usize,
         date: NaiveDate,
         signed_amount: i64,
+        original: &Entry,
     ) -> bool {
         self.selected_wallet()
-            .goes_negative_with(entry_index, date, signed_amount)
+            .goes_negative_with(entry_index, date, signed_amount, Some(original))
     }
 
     /// Applies the correction. A failed vault write puts the previous entry back
@@ -1976,8 +1977,17 @@ impl CofferlyApp {
             return;
         };
 
-        if input.signed_amount < 0
-            && self.edit_would_go_negative(session.entry_index, input.date, input.signed_amount)
+        let original = &session.original;
+        let could_lower_running_balance = input.signed_amount < 0
+            || (original.amount_cents > 0 && input.signed_amount < original.amount_cents)
+            || input.date > original.date;
+        if could_lower_running_balance
+            && self.edit_would_go_negative(
+                session.entry_index,
+                input.date,
+                input.signed_amount,
+                original,
+            )
             && !self.prompts.spend_anyway_is(input.amount)
         {
             self.prompts.arm_spend_anyway(input.amount);

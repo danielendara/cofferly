@@ -388,6 +388,90 @@ fn editing_uses_the_same_validation_as_adding() {
 }
 
 #[test]
+fn reducing_a_deposit_below_zero_asks_first() {
+    let (mut app, _dir) = test_app();
+    let day1 = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+    let day5 = NaiveDate::from_ymd_opt(2026, 9, 5).unwrap();
+    app.selected_wallet_mut().entries = vec![
+        Entry {
+            date: day1,
+            description: "Allowance".to_owned(),
+            amount_cents: 2_000,
+        },
+        Entry {
+            date: day5,
+            description: "Snack".to_owned(),
+            amount_cents: -1_500,
+        },
+    ];
+    app.invalidate_ledger_cache();
+
+    app.begin_entry_edit(0);
+    app.draft.amount = "10.00".to_owned();
+    app.commit_entry_edit();
+
+    assert_eq!(app.status.severity, StatusSeverity::Info);
+    assert!(app.status.text.contains("below zero"));
+    assert!(app.prompts.spend_anyway_is(1_000));
+    assert_eq!(
+        app.selected_wallet().entries[0].amount_cents,
+        2_000,
+        "nothing is written until the parent confirms"
+    );
+
+    app.commit_entry_edit();
+    assert_eq!(app.selected_wallet().entries[0].amount_cents, 1_000);
+    assert_eq!(app.status.severity, StatusSeverity::Success);
+    assert!(!app.prompts.spend_anyway_pending());
+}
+
+#[test]
+fn moving_a_deposit_later_below_zero_asks_first() {
+    let (mut app, _dir) = test_app();
+    let day1 = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+    let day5 = NaiveDate::from_ymd_opt(2026, 9, 5).unwrap();
+    let day10 = NaiveDate::from_ymd_opt(2026, 9, 10).unwrap();
+    app.selected_wallet_mut().entries = vec![
+        Entry {
+            date: day1,
+            description: "Allowance".to_owned(),
+            amount_cents: 2_000,
+        },
+        Entry {
+            date: day5,
+            description: "Snack".to_owned(),
+            amount_cents: -1_500,
+        },
+        Entry {
+            date: day10,
+            description: "Birthday cash".to_owned(),
+            amount_cents: 3_000,
+        },
+    ];
+    app.invalidate_ledger_cache();
+
+    app.begin_entry_edit(0);
+    app.draft.date_input = format_ledger_date(day10);
+    app.commit_entry_edit();
+
+    assert_eq!(app.status.severity, StatusSeverity::Info);
+    assert!(app.status.text.contains("below zero"));
+    assert!(app.prompts.spend_anyway_is(2_000));
+    assert_eq!(
+        app.selected_wallet().entries[0].amount_cents,
+        2_000,
+        "nothing is written until the parent confirms"
+    );
+    assert_eq!(app.selected_wallet().entries[0].date, day1);
+
+    app.commit_entry_edit();
+    assert_eq!(app.selected_wallet().entries[0].amount_cents, 2_000);
+    assert_eq!(app.selected_wallet().entries[0].date, day10);
+    assert_eq!(app.status.severity, StatusSeverity::Success);
+    assert!(!app.prompts.spend_anyway_pending());
+}
+
+#[test]
 fn a_correction_that_goes_negative_mid_ledger_asks_first() {
     let (mut app, _dir) = app_with_entries();
     // Final balance stays positive after this correction, but the balance
